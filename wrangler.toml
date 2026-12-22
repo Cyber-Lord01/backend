@@ -7,7 +7,8 @@ binding = "DB"
 database_name = "trend-db"
 database_id = "6e5c1395-713a-4cc2-8c01-83d9d913be43"
 
-
+[ai]
+binding = "AI"
 
 [vars]
 ENVIRONMENT = "dev"            # "dev" returns OTP codes in responses. Set to "prod" when live.
@@ -23,3 +24,5 @@ CLOUDINARY_API_KEY = "265991349975294"
 #   wrangler secret put JWT_SECRET
 #   wrangler secret put TERMII_API_KEY
 #   wrangler secret put BREVO_API_KEY
+#   wrangler secret put VAPID_PUBLIC_KEY
+#   wrangler secret put VAPID_PRIVATE_KEY
