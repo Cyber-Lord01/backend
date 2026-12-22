@@ -14,4 +14,6 @@ CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, sender_id TEXT, recipie
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT, type TEXT, title TEXT, body TEXT, is_read INTEGER DEFAULT 0, delivery TEXT DEFAULT 'in_app', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY, kind TEXT, booking_id TEXT, payer_id TEXT, business_id TEXT, amount REAL, method TEXT, reference TEXT, proof_url TEXT, status TEXT DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP, verified_at TEXT);
 CREATE TABLE IF NOT EXISTS payouts(business_id TEXT PRIMARY KEY, bank_name TEXT, account_number TEXT, account_name TEXT);
+CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, role TEXT DEFAULT 'client', p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS ix_push_user ON push_subscriptions(user_id);
 INSERT OR IGNORE INTO categories(id,name) VALUES('c1','Hair'),('c2','Nails'),('c3','Makeup'),('c4','Spa & Massage'),('c5','Barbering'),('c6','Skincare');

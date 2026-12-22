@@ -68,12 +68,163 @@ async function sendEmail(env, to, subject, html) {
   const r = await fetch("https://api.brevo.com/v3/smtp/email", { method: "POST", headers: { "content-type": "application/json", "api-key": env.BREVO_API_KEY }, body: JSON.stringify({ sender: { name: "Trend", email: env.BREVO_SENDER }, to: [{ email: to }], subject, htmlContent: html }) });
   return r.ok ? "sent" : "failed";
 }
+let pushTableReady = false;
+async function ensurePushTable(c) {
+  if (pushTableReady) return;
+  await c.run("CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, role TEXT DEFAULT 'client', p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+  pushTableReady = true;
+}
+function concatBytes(...arrays) {
+  const total = arrays.reduce((sum, a) => sum + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrays) { out.set(a, off); off += a.length; }
+  return out;
+}
+async function hkdf(salt, ikm, info, len) {
+  const key = await crypto.subtle.importKey("raw", ikm, { name: "HKDF" }, false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, key, len * 8));
+}
+async function signVapidJwt(env, audience) {
+  const pub = unb64u(env.VAPID_PUBLIC_KEY);
+  const jwk = { kty: "EC", crv: "P-256", x: b64u(pub.slice(1, 33)), y: b64u(pub.slice(33, 65)), d: env.VAPID_PRIVATE_KEY };
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const h = b64u(enc.encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const p = b64u(enc.encode(JSON.stringify({ aud: audience, exp: Math.floor(Date.now() / 1000) + 43200, sub: env.VAPID_SUBJECT || "mailto:support@trend.org.ng" })));
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(h + "." + p));
+  return h + "." + p + "." + b64u(sig);
+}
+async function encryptWebPushPayload(p256dhB64, authB64, payloadObj) {
+  const uaPubBytes = unb64u(p256dhB64);
+  const authSecret = unb64u(authB64);
+  const uaPubKey = await crypto.subtle.importKey("raw", uaPubBytes, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ephemeral = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const asPubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey));
+  const ecdhSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaPubKey }, ephemeral.privateKey, 256));
+  const keyInfo = concatBytes(enc.encode("WebPush: info\0"), uaPubBytes, asPubBytes);
+  const ikm = await hkdf(authSecret, ecdhSecret, keyInfo, 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, enc.encode("Content-Encoding: aes128gcm\0"), 16);
+  const nonce = await hkdf(salt, ikm, enc.encode("Content-Encoding: nonce\0"), 12);
+  const aesKey = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["encrypt"]);
+  const plaintext = concatBytes(enc.encode(JSON.stringify(payloadObj)), new Uint8Array([2]));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, aesKey, plaintext));
+  const header = new Uint8Array(21 + asPubBytes.length);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096, false);
+  header[20] = asPubBytes.length;
+  header.set(asPubBytes, 21);
+  return concatBytes(header, ciphertext);
+}
+async function sendWebPush(c, userId, payload) {
+  if (!c.env.VAPID_PUBLIC_KEY || !c.env.VAPID_PRIVATE_KEY) return "skipped:no_vapid";
+  try {
+    await ensurePushTable(c);
+    const subs = await c.all("SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?", userId);
+    if (!subs.length) return "skipped:no_sub";
+    let sent = 0;
+    for (const sub of subs) {
+      try {
+        const origin = new URL(sub.endpoint).origin;
+        const jwt = await signVapidJwt(c.env, origin);
+        const body = await encryptWebPushPayload(sub.p256dh, sub.auth, payload);
+        const res = await fetch(sub.endpoint, {
+          method: "POST",
+          headers: {
+            TTL: "86400",
+            "Content-Encoding": "aes128gcm",
+            "Content-Type": "application/octet-stream",
+            Authorization: `vapid t=${jwt}, k=${c.env.VAPID_PUBLIC_KEY}`,
+          },
+          body,
+        });
+        if (res.status === 404 || res.status === 410) {
+          await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
+        } else if (res.ok) {
+          sent++;
+        }
+      } catch (err) {
+        console.error("push send error:", err);
+      }
+    }
+    return sent > 0 ? "sent" : "failed";
+  } catch (err) {
+    console.error("sendWebPush error:", err);
+    return "failed";
+  }
+}
+async function sendWelcome(c, userId, role, name) {
+  try {
+    if (!userId) return;
+    const existing = await c.one("SELECT id FROM messages WHERE sender_id='trend_support' AND recipient_id=? LIMIT 1", userId);
+    if (existing) return;
+    const cleanName = String(name || "").trim();
+    const firstName = cleanName ? cleanName.split(/\s+/)[0] : "there";
+    let body;
+    if (role === "business") {
+      body = `Welcome to TREND, ${cleanName || "Partner"}! Add your first service and connect your payout wallet so customers can discover and book your salon right away. Reply here anytime if you need help getting started.`;
+    } else if (role === "staff") {
+      body = `Hi ${firstName}, welcome to TREND! You're all set to view incoming bookings, manage your active appointments, and track your schedule from your dashboard. Reply here anytime if you need assistance.`;
+    } else {
+      body = `Hi ${firstName}, welcome to TREND! Explore verified salons near you, compare services, and book in seconds. Reply here anytime if you ever need help with a booking or your account.`;
+    }
+    await c.run("INSERT INTO messages(id,sender_id,recipient_id,body,media_url,is_read) VALUES(?,?,?,?,NULL,0)", uid(), "trend_support", userId, body);
+    await c.run("INSERT INTO notifications(id,user_id,type,title,body,is_read,delivery) VALUES(?,?,?,?,?,0,'in_app')", uid(), userId, "message", "Welcome to TREND", body.slice(0, 140));
+  } catch (err) {
+    console.error("sendWelcome error:", err);
+  }
+}
+function bytesToBase64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+async function verifySalonPhoto(env, file) {
+  if (!env.AI || !file || !String(file.type || "").toLowerCase().startsWith("image/")) return;
+  let result;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const dataUrl = `data:${file.type};base64,${bytesToBase64(bytes)}`;
+    result = await env.AI.run("@cf/meta/llama-4-scout-17b-16e-instruct", {
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "You moderate salon onboarding photos for a beauty & grooming booking app. Reply ONLY with strict JSON: {\"valid\":true|false,\"reason\":\"short reason\"}. Set valid=true if the photo shows a real hair salon, barbershop, spa, nail studio, makeup studio, beauty workspace, storefront, interior, chairs, or salon equipment. Set valid=false if it is a meme, screenshot, flyer/text graphic, random selfie/portrait with no salon context, unrelated object, or inappropriate image.",
+            },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ],
+      max_tokens: 80,
+    });
+  } catch (err) {
+    // Fail open if Workers AI free quota is exhausted or temporarily unavailable so signups are never blocked
+    console.warn("verifySalonPhoto AI check skipped:", err);
+    return;
+  }
+  const rawText = String(result?.response || result?.choices?.[0]?.message?.content || "").trim();
+  const match = rawText.match(/\{[\s\S]*\}/);
+  if (!match) return;
+  let parsed = null;
+  try { parsed = JSON.parse(match[0]); } catch { return; }
+  if (parsed && parsed.valid === false) {
+    const reason = String(parsed.reason || "").trim();
+    bad("Please upload a real photo of your salon interior or storefront" + (reason ? ` (${reason})` : ""), 400);
+  }
+}
 async function notify(c, userId, type, title, body) {
   const u = await c.one("SELECT email,phone,settings FROM users WHERE id=?", userId) || await c.one("SELECT email,phone,'{}' settings FROM staff WHERE id=?", userId);
   if (!u) return;
   const s = pj(u.settings, {}); const d = [];
   if (u.phone && s.sms !== false) d.push("sms:" + await sendSMS(c.env, u.phone, title + ": " + body));
   if (u.email && s.email !== false) d.push("email:" + await sendEmail(c.env, u.email, title, "<p>" + body + "</p>"));
+  d.push("push:" + await sendWebPush(c, userId, { title, body, url: type === "message" ? "/home/messages" : "/notifications" }));
   await c.run("INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)", uid(), userId, type, title, body, d.join(",") || "in_app");
 }
 async function otp(c, target, purpose) {
@@ -156,6 +307,7 @@ r("POST", "/api/auth/register", "-", "Register a client or business owner. Retur
   if (await c.one("SELECT id FROM users WHERE email=? OR phone=?", b.email || "-", b.phone || "-")) bad("Account already exists", 409);
   const id = uid(), salt = uid(), role = b.role || "client";
   await c.run("INSERT INTO users(id,role,name,email,phone,password_hash,salt) VALUES(?,?,?,?,?,?,?)", id, role, b.name, b.email || null, b.phone || null, await hashPw(b.password, salt), salt);
+  c.ctx.waitUntil(sendWelcome(c, id, role, b.name));
   return [{ token: await signJWT(c.env, { sub: id, role }), user: { id, role, name: b.name } }, 201];
 });
 r("POST", "/api/auth/login", "-", "Log in with email or phone and password. Returns a token.", { identifier: "ada@example.com", password: "Passw0rd!" }, async (c) => {
@@ -171,8 +323,10 @@ r("POST", "/api/auth/google", "-", "Sign in or sign up with Google. Send the Fir
   let u = await c.one("SELECT * FROM users WHERE email=?", g.email), created = false;
   if (!u) {
     const role = c.body.role === "business" ? "business" : "client", id = uid();
-    await c.run("INSERT INTO users(id,role,name,email,image,verified) VALUES(?,?,?,?,?,1)", id, role, g.name || g.email.split("@")[0], g.email, g.picture || null);
-    u = { id, role, name: g.name }; created = true;
+    const displayName = g.name || g.email.split("@")[0];
+    await c.run("INSERT INTO users(id,role,name,email,image,verified) VALUES(?,?,?,?,?,1)", id, role, displayName, g.email, g.picture || null);
+    u = { id, role, name: displayName }; created = true;
+    c.ctx.waitUntil(sendWelcome(c, id, role, displayName));
   }
   return [{ token: await signJWT(c.env, { sub: u.id, role: u.role }), user: { id: u.id, role: u.role, name: u.name }, created }, created ? 201 : 200];
 });
@@ -192,13 +346,16 @@ r("POST", "/api/auth/password/reset", "-", "Set a new password using the reset c
 r("POST", "/api/auth/staff-login", "-", "Staff log in with the code their business gave them", { code: "A1B2C3" }, async (c) => {
   need(c.body, "code"); const s = await c.one("SELECT * FROM staff WHERE login_code=? AND active=1", String(c.body.code).toUpperCase());
   if (!s) bad("Invalid staff code", 401);
+  if (!s.onboarded) c.ctx.waitUntil(sendWelcome(c, s.id, "staff", s.name));
   return { token: await signJWT(c.env, { sub: s.id, role: "staff", bid: s.business_id }), staff: { id: s.id, name: s.name, onboarded: !!s.onboarded } };
 });
 r("GET", "/api/auth/me", "any", "Get the signed-in user", null, async (c) => (c.user.role === "staff" ? await c.one("SELECT id,name,phone,email,title,image,onboarded,business_id FROM staff WHERE id=?", c.user.sub) : await c.one("SELECT id,role,name,email,phone,image,verified,settings FROM users WHERE id=?", c.user.sub)));
 r("PUT", "/api/profile", "client,business", "Update name, email, phone, image URL or notification settings", { name: "Ada O.", settings: { sms: true, email: false } }, async (c) => { await patch(c, "users", c.user.sub, c.body, ["name", "email", "phone", "image", "settings"]); return { updated: true }; });
 r("POST", "/api/uploads", "any", "Upload an image or media file (multipart field: file) to Cloudinary. Returns its URL.", null, async (c) => {
-  cldReady(c.env); const f = (await c.req.formData()).get("file"); if (!f || !f.size) bad("Attach a file in the 'file' field");
+  cldReady(c.env); const form = await c.req.formData(); const f = form.get("file"); if (!f || !f.size) bad("Attach a file in the 'file' field");
   if (f.size > 10e6) bad("File too large (10 MB max)", 413);
+  const uploadContext = String(form.get("context") || "").trim().toLowerCase();
+  if (uploadContext === "salon_photo") await verifySalonPhoto(c.env, f);
   const ts = Math.floor(Date.now() / 1000), folder = "trend", fd = new FormData();
   fd.append("file", f); fd.append("api_key", c.env.CLOUDINARY_API_KEY); fd.append("timestamp", ts); fd.append("folder", folder); fd.append("signature", await cldSign(c.env, { folder, timestamp: ts }));
   const res = await fetch("https://api.cloudinary.com/v1_1/" + c.env.CLOUDINARY_CLOUD_NAME + "/auto/upload", { method: "POST", body: fd }), d = await res.json();
@@ -323,6 +480,24 @@ r("POST", "/api/messages", "any", "Send a message, optionally with an uploaded m
 r("GET", "/api/notifications", "any", "My notifications", null, (c) => c.all("SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100", c.user.sub));
 r("POST", "/api/notifications/:id/read", "any", "Mark a notification as read", null, async (c) => { await c.run("UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?", c.params.id, c.user.sub); return { read: true }; });
 r("PUT", "/api/settings/notifications", "client,business", "Set SMS and email notification preferences", { sms: true, email: true }, async (c) => { await c.run("UPDATE users SET settings=? WHERE id=?", JSON.stringify({ sms: c.body.sms !== false, email: c.body.email !== false }), c.user.sub); return { updated: true }; });
+r("GET", "/api/push/vapid-key", "-", "Get the public VAPID key for Web Push subscriptions", null, async (c) => {
+  if (!c.env.VAPID_PUBLIC_KEY) bad("Web Push VAPID key is not configured on the server", 503);
+  return { publicKey: c.env.VAPID_PUBLIC_KEY };
+});
+r("POST", "/api/push/subscribe", "any", "Save a browser Web Push subscription for the signed-in user", { endpoint: "https://fcm.googleapis.com/...", keys: { p256dh: "...", auth: "..." } }, async (c) => {
+  need(c.body, "endpoint");
+  const keys = c.body.keys || {};
+  if (!keys.p256dh || !keys.auth) bad("Missing push subscription keys (p256dh, auth)");
+  await ensurePushTable(c);
+  await c.run("INSERT INTO push_subscriptions(endpoint,user_id,role,p256dh,auth) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET user_id=?2,role=?3,p256dh=?4,auth=?5", String(c.body.endpoint), c.user.sub, c.user.role || "client", String(keys.p256dh), String(keys.auth));
+  return [{ subscribed: true }, 201];
+});
+r("DELETE", "/api/push/subscribe", "any", "Remove a browser Web Push subscription", { endpoint: "https://fcm.googleapis.com/..." }, async (c) => {
+  need(c.body, "endpoint");
+  await ensurePushTable(c);
+  await c.run("DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?", String(c.body.endpoint), c.user.sub);
+  return { unsubscribed: true };
+});
 
 // 7. Payments (manual)
 r("GET", "/api/payments/bank-details", "-", "Trend's bank account details for manual transfers", null, (c) => pj(c.env.BANK_DETAILS, {}));
