@@ -29,3 +29,5 @@ CLOUDINARY_API_KEY = "491797772892979"
 #   wrangler secret put CLOUDINARY_API_SECRET
 #   wrangler secret put TERMII_API_KEY
 #   wrangler secret put BREVO_API_KEY
+#   wrangler secret put VAPID_PUBLIC_KEY
+#   wrangler secret put VAPID_PRIVATE_KEY
