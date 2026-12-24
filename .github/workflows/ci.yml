@@ -1,0 +1,20 @@
+name: TREND Backend Security Tests
+
+on:
+  push:
+    branches: [main, production-remediation]
+  pull_request:
+
+jobs:
+  security-tests:
+    name: Syntax & Automated Security Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Worker Syntax
+        run: node --check src/index.js && node --check src/security.js
+      - name: Run Automated Security, Concurrency & Staff Auth Tests
+        run: node --experimental-sqlite --test test/security.test.mjs test/concurrency_and_staff_auth.test.mjs

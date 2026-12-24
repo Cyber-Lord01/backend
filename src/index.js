@@ -1,12 +1,35 @@
 import { DOCS_HTML } from "./docs.js";
+import {
+  SECURITY_HEADERS,
+  buildCorsHeaders,
+  checkRateLimit,
+  ensureSecurityTables,
+  getClientIp,
+  isDevEnv,
+  logSecurityEvent,
+  timingSafeEqualStr,
+  validateImageFile,
+  validatePushEndpoint,
+  validateSafeMediaUrl,
+} from "./security.js";
 
 /* ---------- helpers ---------- */
 const enc = new TextEncoder();
-const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization,content-type", "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS" };
-const J = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "content-type": "application/json", ...CORS } });
+const makeJson = (req, env, d, s = 200, extra = {}) =>
+  new Response(JSON.stringify(d), {
+    status: s,
+    headers: { "content-type": "application/json", ...SECURITY_HEADERS, ...buildCorsHeaders(req, env), ...extra },
+  });
 const S = (data, status) => ({ __status: status, data });
-class E extends Error { constructor(s, m) { super(m); this.s = s; } }
-const bad = (m, s = 400) => { throw new E(s, m); };
+class E extends Error { constructor(s, m, extra = {}) { super(m); this.s = s; this.extra = extra; } }
+const bad = (m, s = 400, extra = {}) => { throw new E(s, m, extra); };
+async function enforceRate(c, bucket, identifier, maxAttempts, windowMs, lockoutMs = windowMs) {
+  const res = await checkRateLimit(c, bucket, identifier, maxAttempts, windowMs, lockoutMs);
+  if (!res.allowed) {
+    await logSecurityEvent(c, "rate_limit_exceeded", c.user?.sub || null, { bucket, identifier });
+    bad("Too many requests. Please try again later.", 429, { "retry-after": String(res.retryAfterSec) });
+  }
+}
 const need = (b, ...k) => {
   if (!b || typeof b !== "object" || Array.isArray(b)) bad("Body must be a JSON object");
   const m = k.filter((x) => b[x] === undefined || b[x] === null || b[x] === "");
@@ -90,10 +113,10 @@ const hkey = (s) => {
 
 const MAIN_ADMIN_EMAIL = "gchigozie335@gmail.com";
 
-let schemaChecked = false;
+const upgradedDbs = new WeakSet();
 async function ensureSchemaUpgrades(db) {
-  if (schemaChecked) return;
-  schemaChecked = true;
+  if (!db || upgradedDbs.has(db)) return;
+  upgradedDbs.add(db);
   const alters = [
     "ALTER TABLE businesses ADD COLUMN photos TEXT DEFAULT '[]'",
     "ALTER TABLE businesses ADD COLUMN amenities TEXT DEFAULT ''",
@@ -163,6 +186,13 @@ async function ensureSchemaUpgrades(db) {
     `INSERT OR IGNORE INTO alert_rules(key,label,description,enabled,recipient_email) VALUES('termii_otp_delivery','Termii OTP Delivery < 95%','Alert when Termii SMS OTP delivery drops below SLA',1,'${MAIN_ADMIN_EMAIL}')`,
     `INSERT OR IGNORE INTO alert_rules(key,label,description,enabled,recipient_email) VALUES('worker_5xx_spike','Worker 5xx Error Spike > 10/hr','Immediate alert on server 5xx error spikes',1,'${MAIN_ADMIN_EMAIL}')`,
     `INSERT OR IGNORE INTO alert_rules(key,label,description,enabled,recipient_email) VALUES('daily_summary_9pm','Daily Executive Summary at 9:00 PM WAT','GMV, signups & SLA digest via Brevo Email',1,'${MAIN_ADMIN_EMAIL}')`,
+    "ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1",
+    "ALTER TABLE staff ADD COLUMN token_version INTEGER DEFAULT 1",
+    "ALTER TABLE staff ADD COLUMN login_code_expires INTEGER",
+    "CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, reset_at INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, exp INTEGER NOT NULL, revoked_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE TABLE IF NOT EXISTS security_audit_logs(id TEXT PRIMARY KEY, event_type TEXT NOT NULL, actor_id TEXT, ip TEXT, details TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_payments_booking_confirmed ON payments(booking_id) WHERE booking_id IS NOT NULL AND status = 'confirmed'",
   ];
   for (const sql of alters) {
     try { await db.prepare(sql).run(); } catch { /* column already exists */ }
@@ -170,8 +200,11 @@ async function ensureSchemaUpgrades(db) {
 }
 
 async function signJWT(env, payload) {
+  if (!env.JWT_SECRET) bad("Server authentication is not configured", 500);
+  const ttl = Math.min(86400 * 7, Math.max(300, parseInt(env.JWT_TTL_SECONDS || "86400", 10) || 86400));
+  const iat = Math.floor(Date.now() / 1000);
   const h = b64u(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
-  const p = b64u(enc.encode(JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + 1209600 })));
+  const p = b64u(enc.encode(JSON.stringify({ ...payload, ver: payload.ver || 1, jti: uid(), iss: "trend-api", iat, exp: iat + ttl })));
   return h + "." + p + "." + b64u(await crypto.subtle.sign("HMAC", await hkey(env.JWT_SECRET), enc.encode(h + "." + p)));
 }
 async function verifyJWT(env, t) {
@@ -448,15 +481,19 @@ async function otp(c, rawTarget, purpose) {
       uid(), "OTP", purpose, delivery.startsWith("failed") ? 502 : 200, Date.now() - t0, isEmail ? "brevo" : "termii", delivery
     );
   } catch { /* non-fatal */ }
-  return c.env.ENVIRONMENT === "dev" ? { dev_code: code, delivery } : {};
+  const allowEcho = isDevEnv(c.env) && String(c.env.ALLOW_DEV_OTP_ECHO || "").toLowerCase() === "true";
+  return allowEcho ? { dev_code: code, delivery } : {};
 }
 async function checkOtp(c, rawTarget, purpose, code, consume = true) {
   const target = normTarget(rawTarget);
   const targets = target.includes("@") ? [target] : phoneVariants(target);
   const ph = targets.map(() => "?").join(",");
-  const o = await c.one("SELECT * FROM otps WHERE target IN (" + ph + ") AND purpose=? AND code=? AND used=0 AND expires>? ORDER BY expires DESC", ...targets, purpose, String(code).trim(), Date.now());
+  const o = await c.one("SELECT * FROM otps WHERE target IN (" + ph + ") AND purpose=? AND code=? AND used=0 AND expires>? ORDER BY expires DESC LIMIT 1", ...targets, purpose, String(code).trim(), Date.now());
   if (!o) bad("Invalid or expired code", 401);
-  if (consume) await c.run("UPDATE otps SET used=1 WHERE id=?", o.id);
+  if (consume) {
+    const res = await c.run("UPDATE otps SET used=1 WHERE id=? AND used=0", o.id);
+    if (!res?.meta || res.meta.changes !== 1) bad("Invalid or expired code", 401);
+  }
 }
 
 const NIGERIA_CITY_COORDS = {
@@ -775,7 +812,15 @@ async function markLeadConverted(c, phone, email) {
   } catch { /* non-fatal */ }
 }
 
-r("GET", "/api/health", "-", "Check the API is running", null, async () => ({ ok: true, time: now() }));
+r("GET", "/api/health", "-", "Check the API and database are running", null, async (c) => {
+  try {
+    const row = await c.one("SELECT 1 AS ok");
+    if (!row || row.ok !== 1) return S({ ok: false, db: "error", time: now() }, 503);
+    return { ok: true, db: "connected", time: now() };
+  } catch {
+    return S({ ok: false, db: "unavailable", time: now() }, 503);
+  }
+});
 r("POST", "/api/auth/check-exists", "-", "Check whether a phone number or email already has an account for the given role", { phone: "+2348012345678", role: "client" }, async (c) => {
   const b = c.body || {};
   const role = b.role === "business" ? "business" : "client";
@@ -864,15 +909,17 @@ r("POST", "/api/auth/register", "-", "Register a client or business owner. Retur
 });
 r("POST", "/api/auth/login", "-", "Log in with email, phone, username, or business name and password for a specific role. Returns a token.", { identifier: "ada@example.com", password: "Passw0rd!", role: "client" }, async (c) => {
   need(c.body, "identifier", "password");
+  await enforceRate(c, "login_ip", getClientIp(c.req), 15, 15 * 60 * 1000);
+  await enforceRate(c, "login_acct", String(c.body.identifier).trim().toLowerCase(), 8, 15 * 60 * 1000);
   const requestedRole = c.body.role === "business" || c.body.role === "client" ? c.body.role : null;
   const rawPw = String(c.body.password);
   const candidates = await findUsersByIdentifier(c, c.body.identifier, requestedRole);
 
   if (candidates.length > 0) {
     for (const u of candidates) {
-      if (u.salt && u.password_hash && u.password_hash === (await hashPw(rawPw, u.salt))) {
+      if (u.salt && u.password_hash && timingSafeEqualStr(u.password_hash, await hashPw(rawPw, u.salt))) {
         return {
-          token: await signJWT(c.env, { sub: u.id, role: u.role }),
+          token: await signJWT(c.env, { sub: u.id, role: u.role, ver: u.token_version || 1 }),
           user: { id: u.id, role: u.role, name: u.name, email: u.email, phone: u.phone, image: u.image, verified: !!u.verified },
         };
       }
@@ -881,6 +928,7 @@ r("POST", "/api/auth/login", "-", "Log in with email, phone, username, or busine
     if (allGoogleOnly) {
       bad("This account uses Google Sign-In. Tap 'Continue with Google' or reset your password.", 401);
     }
+    await logSecurityEvent(c, "login_failed", null, { identifier: String(c.body.identifier).trim().toLowerCase() });
     bad("Incorrect password. Please try again or tap 'Forgotten password?'.", 401);
   }
 
@@ -896,7 +944,16 @@ r("POST", "/api/auth/login", "-", "Log in with email, phone, username, or busine
   }
   bad("No account found with that username, email, or phone number.", 404);
 });
+r("POST", "/api/auth/logout", "any", "Revoke the current access token immediately", null, async (c) => {
+  if (c.user?.jti) {
+    await ensureSecurityTables(c);
+    await c.run("INSERT OR IGNORE INTO revoked_tokens(jti, exp) VALUES(?, ?)", c.user.jti, c.user.exp || Math.floor(Date.now() / 1000) + 86400);
+    await logSecurityEvent(c, "logout", c.user.sub, { role: c.user.role });
+  }
+  return { logged_out: true };
+});
 r("POST", "/api/auth/google", "-", "Sign in or sign up with Google for a specific role. Send the Firebase ID token from the frontend.", { id_token: "FIREBASE_ID_TOKEN", role: "client" }, async (c) => {
+  await enforceRate(c, "google_ip", getClientIp(c.req), 20, 15 * 60 * 1000);
   need(c.body, "id_token");
   const g = await verifyFirebase(c.env, c.body.id_token);
   if (!g.email || !g.email_verified) bad("Google account email is not verified", 401);
@@ -906,16 +963,27 @@ r("POST", "/api/auth/google", "-", "Sign in or sign up with Google for a specifi
   if (!u) {
     const id = uid();
     await c.run("INSERT INTO users(id,role,name,email,image,verified) VALUES(?,?,?,?,?,1)", id, role, g.name || email.split("@")[0], email, g.picture || null);
-    u = { id, role, name: g.name || email.split("@")[0], email, phone: null, image: g.picture || null, verified: 1 }; created = true;
+    u = { id, role, name: g.name || email.split("@")[0], email, phone: null, image: g.picture || null, verified: 1, token_version: 1 }; created = true;
   } else if (!u.verified) {
-    await c.run("UPDATE users SET verified=1 WHERE id=?", u.id);
+    // Prevent OAuth pre-hijacking: wipe unverified password credentials and rotate token_version
+    const nextVer = (Number(u.token_version) || 1) + 1;
+    await c.run("UPDATE users SET password_hash=NULL, salt=NULL, verified=1, token_version=? WHERE id=?", nextVer, u.id);
     u.verified = 1;
+    u.token_version = nextVer;
+    await logSecurityEvent(c, "oauth_prehijack_mitigated", u.id, { email });
   }
-  return S({ token: await signJWT(c.env, { sub: u.id, role: u.role }), user: { id: u.id, role: u.role, name: u.name, email: u.email, phone: u.phone || null, image: u.image, verified: true }, created }, created ? 201 : 200);
+  return S({ token: await signJWT(c.env, { sub: u.id, role: u.role, ver: u.token_version || 1 }), user: { id: u.id, role: u.role, name: u.name, email: u.email, phone: u.phone || null, image: u.image, verified: true }, created }, created ? 201 : 200);
 });
-r("POST", "/api/auth/otp/send", "-", "Send a 4-digit verification OTP by SMS (Termii) or email (Brevo)", { target: "+2348012345678" }, async (c) => { need(c.body, "target"); return { sent: true, ...(await otp(c, c.body.target, "verify")) }; });
+r("POST", "/api/auth/otp/send", "-", "Send a 4-digit verification OTP by SMS (Termii) or email (Brevo)", { target: "+2348012345678" }, async (c) => {
+  need(c.body, "target");
+  await enforceRate(c, "otp_send_ip", getClientIp(c.req), 6, 15 * 60 * 1000);
+  await enforceRate(c, "otp_send_target", String(c.body.target).trim(), 3, 15 * 60 * 1000);
+  return { sent: true, ...(await otp(c, c.body.target, "verify")) };
+});
 r("POST", "/api/auth/otp/verify", "-", "Verify a 4-digit OTP and mark the account as verified", { target: "+2348012345678", code: "1234", role: "client" }, async (c) => {
   need(c.body, "target", "code");
+  await enforceRate(c, "otp_verify_ip", getClientIp(c.req), 10, 15 * 60 * 1000);
+  await enforceRate(c, "otp_verify_target", String(c.body.target).trim(), 5, 15 * 60 * 1000);
   const target = normTarget(c.body.target);
   const role = c.body.role === "business" || c.body.role === "client" ? c.body.role : null;
   await checkOtp(c, target, "verify", c.body.code);
@@ -933,6 +1001,8 @@ r("POST", "/api/auth/otp/verify", "-", "Verify a 4-digit OTP and mark the accoun
 });
 r("POST", "/api/auth/password/forgot", "-", "Send a 4-digit password reset code", { identifier: "ada@example.com", role: "client" }, async (c) => {
   need(c.body, "identifier");
+  await enforceRate(c, "pw_forgot_ip", getClientIp(c.req), 6, 15 * 60 * 1000);
+  await enforceRate(c, "pw_forgot_target", String(c.body.identifier).trim(), 3, 15 * 60 * 1000);
   const role = c.body.role === "business" || c.body.role === "client" ? c.body.role : null;
   const u = await findUserByIdentifier(c, c.body.identifier, role);
   const deliveryTarget = u ? (String(c.body.identifier).includes("@") ? (u.email || u.phone) : (u.phone || u.email)) : null;
@@ -940,10 +1010,12 @@ r("POST", "/api/auth/password/forgot", "-", "Send a 4-digit password reset code"
 });
 r("POST", "/api/auth/password/reset", "-", "Set a new password using the 4-digit reset code", { identifier: "ada@example.com", code: "1234", new_password: "NewPassw0rd!", role: "client" }, async (c) => {
   need(c.body, "identifier", "code", "new_password");
-  if (!String(c.body.new_password).length) bad("Password is required");
+  await enforceRate(c, "pw_reset_ip", getClientIp(c.req), 8, 15 * 60 * 1000);
+  await enforceRate(c, "pw_reset_target", String(c.body.identifier).trim(), 5, 15 * 60 * 1000);
+  if (typeof c.body.new_password !== "string" || c.body.new_password.length < 8) bad("Password must be at least 8 characters");
   const role = c.body.role === "business" || c.body.role === "client" ? c.body.role : null;
   const u = await findUserByIdentifier(c, c.body.identifier, role);
-  if (!u) bad("Account not found", 404);
+  if (!u) bad("Invalid or expired code", 401);
   const otpTargets = [...new Set([c.body.identifier, u.phone, u.email].filter(Boolean))];
   let verified = false;
   for (const t of otpTargets) {
@@ -951,28 +1023,42 @@ r("POST", "/api/auth/password/reset", "-", "Set a new password using the 4-digit
   }
   if (!verified) bad("Invalid or expired code", 401);
   const salt = uid();
-  await c.run("UPDATE users SET password_hash=?,salt=? WHERE id=?", await hashPw(c.body.new_password, salt), salt, u.id);
+  await c.run("UPDATE users SET password_hash=?,salt=?,token_version=COALESCE(token_version,1)+1 WHERE id=?", await hashPw(c.body.new_password, salt), salt, u.id);
+  await logSecurityEvent(c, "password_reset", u.id, {});
   return { reset: true };
 });
 r("POST", "/api/auth/change-password", "client,business", "Change password for the currently signed-in user", { current_password: "OldPassw0rd!", new_password: "NewPassw0rd!" }, async (c) => {
   need(c.body, "new_password");
   const newPw = String(c.body.new_password || "");
-  if (newPw.length < 4) bad("New password must be at least 4 characters");
+  if (newPw.length < 8) bad("New password must be at least 8 characters");
   const u = await c.one("SELECT id,password_hash,salt FROM users WHERE id=?", c.user.sub);
   if (!u) bad("User not found", 404);
   if (c.body.current_password !== undefined && String(c.body.current_password).length > 0 && u.password_hash && u.salt) {
     const checkHash = await hashPw(String(c.body.current_password), u.salt);
-    if (checkHash !== u.password_hash) bad("Current password is incorrect", 401);
+    if (!timingSafeEqualStr(checkHash, u.password_hash)) bad("Current password is incorrect", 401);
   }
   const salt = uid();
-  await c.run("UPDATE users SET password_hash=?,salt=? WHERE id=?", await hashPw(newPw, salt), salt, u.id);
+  await c.run("UPDATE users SET password_hash=?,salt=?,token_version=COALESCE(token_version,1)+1 WHERE id=?", await hashPw(newPw, salt), salt, u.id);
   return { changed: true };
 });
-r("POST", "/api/auth/staff-login", "-", "Staff log in with the 4-digit code their business gave them", { code: "1234" }, async (c) => {
+r("POST", "/api/auth/staff-login", "-", "Staff log in with the one-time 24h code their business gave them", { code: "1234" }, async (c) => {
   need(c.body, "code");
-  const s = await c.one("SELECT * FROM staff WHERE login_code=? AND active=1", String(c.body.code).trim().toUpperCase());
-  if (!s) bad("Invalid staff code", 401);
-  return { token: await signJWT(c.env, { sub: s.id, role: "staff", bid: s.business_id }), staff: { id: s.id, name: s.name, title: s.title, image: s.image, onboarded: !!s.onboarded, business_id: s.business_id } };
+  await enforceRate(c, "staff_login_ip", getClientIp(c.req), 8, 15 * 60 * 1000);
+  const cleanCode = String(c.body.code).trim().toUpperCase();
+  await enforceRate(c, "staff_login_code", cleanCode, 5, 15 * 60 * 1000);
+  const s = await c.one("SELECT * FROM staff WHERE login_code=? AND active=1", cleanCode);
+  if (!s) {
+    await logSecurityEvent(c, "staff_login_failed", null, {});
+    bad("Invalid staff code", 401);
+  }
+  if (s.login_code_expires && Number(s.login_code_expires) < Date.now()) {
+    await c.run("UPDATE staff SET login_code=NULL, login_code_expires=NULL WHERE id=?", s.id);
+    bad("Staff login code has expired. Ask your business owner for a new code.", 401);
+  }
+  const consumed = await c.run("UPDATE staff SET login_code=NULL, login_code_expires=NULL WHERE id=? AND active=1 AND login_code=?", s.id, cleanCode);
+  if (!consumed?.meta || consumed.meta.changes !== 1) bad("Invalid or already used staff code", 401);
+  await logSecurityEvent(c, "staff_login_success", s.id, { business_id: s.business_id });
+  return { token: await signJWT(c.env, { sub: s.id, role: "staff", bid: s.business_id, ver: s.token_version || 1 }), staff: { id: s.id, name: s.name, title: s.title, image: s.image, onboarded: !!s.onboarded, business_id: s.business_id } };
 });
 r("GET", "/api/auth/me", "any", "Get the signed-in user", null, async (c) => {
   if (c.user.role === "staff") {
@@ -1332,6 +1418,10 @@ r("POST", "/api/uploads", "any", "Upload an image or media file (multipart field
   let agentReason = "";
   let uploaderBizId = null;
 
+  await enforceRate(c, "upload_user", c.user.sub, 30, 15 * 60 * 1000);
+  const imgCheck = await validateImageFile(f);
+  if (!imgCheck.ok) bad(imgCheck.reason, 400);
+
   // Prepare Cloudinary upload helper so it runs IN PARALLEL with AI scanning & D1 checks
   const uploadToCloudinary = async (payloadBlob) => {
     const ts = Math.floor(Date.now() / 1000), folder = "trend", fd = new FormData();
@@ -1340,9 +1430,9 @@ r("POST", "/api/uploads", "any", "Upload an image or media file (multipart field
     fd.append("timestamp", ts);
     fd.append("folder", folder);
     fd.append("signature", await cldSign(c.env, { folder, timestamp: ts }));
-    const res = await fetch("https://api.cloudinary.com/v1_1/" + c.env.CLOUDINARY_CLOUD_NAME + "/auto/upload", { method: "POST", body: fd });
+    const res = await fetch("https://api.cloudinary.com/v1_1/" + c.env.CLOUDINARY_CLOUD_NAME + "/image/upload", { method: "POST", body: fd });
     const data = await res.json();
-    if (!res.ok) bad("Upload failed: " + (data.error?.message || res.status), 502);
+    if (!res.ok) bad("Upload failed", 502);
     return data;
   };
 
@@ -1679,7 +1769,21 @@ r("POST", "/api/bookings", "client", "Create a booking. Starts as 'pending' unti
   const requestedStaff = b.staff_id || null;
   const hit = (await slots(c, s, b.date, dur, requestedStaff)).find((x) => x.start === b.start) || bad("That time is no longer available", 409);
   const id = uid(), staff = requestedStaff || hit.staff_ids[0] || null;
-  await c.run("INSERT INTO bookings(id,client_id,business_id,staff_id,service_id,addons,appointment_type,date,start_time,end_time,price,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", id, c.user.sub, s.business_id, staff, s.id, JSON.stringify(add), b.appointment_type || "in_shop", b.date, b.start, hm(mins(b.start) + dur), price, b.notes || "");
+  const endTime = hm(mins(b.start) + dur);
+  const ins = await c.run(
+    `INSERT INTO bookings(id,client_id,business_id,staff_id,service_id,addons,appointment_type,date,start_time,end_time,price,notes)
+     SELECT ?,?,?,?,?,?,?,?,?,?,?,?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM bookings
+       WHERE ((? IS NOT NULL AND staff_id=?) OR (? IS NULL AND business_id=? AND staff_id IS NULL))
+         AND date=?
+         AND status IN ('pending','upcoming','awaiting_arrival','in_progress')
+         AND start_time < ? AND end_time > ?
+     )`,
+    id, c.user.sub, s.business_id, staff, s.id, JSON.stringify(add), b.appointment_type || "in_shop", b.date, b.start, endTime, price, b.notes || "",
+    staff, staff, staff, s.business_id, b.date, endTime, b.start
+  );
+  if (!ins?.meta || ins.meta.changes !== 1) bad("That time is no longer available", 409);
   const [bz, cu] = await Promise.all([
     c.one("SELECT owner_id,name,address,city FROM businesses WHERE id=?", s.business_id),
     c.one("SELECT name FROM users WHERE id=?", c.user.sub),
@@ -1785,7 +1889,23 @@ r("POST", "/api/bookings/:id/reschedule", "client,business", "Move a booking to 
   const s = await c.one("SELECT * FROM services WHERE id=?", b.service_id), dur = Math.max(15, mins(b.end_time) - mins(b.start_time));
   if (!(await slots(c, s, c.body.date, dur, b.staff_id || null, b.id)).some((x) => x.start === c.body.start)) bad("That time is not available", 409);
   const nextStatus = c.user.role === "business" ? b.status : "pending";
-  await patch(c, "bookings", b.id, { date: c.body.date, start_time: c.body.start, end_time: hm(mins(c.body.start) + dur), status: nextStatus, reminder_sent: 0, updated_at: now() }, ["date", "start_time", "end_time", "status", "reminder_sent", "updated_at"]);
+  const nextEnd = hm(mins(c.body.start) + dur);
+  const upd = await c.run(
+    `UPDATE bookings
+     SET date=?, start_time=?, end_time=?, status=?, reminder_sent=0, updated_at=?
+     WHERE id=?
+       AND status IN ('pending','upcoming')
+       AND NOT EXISTS (
+         SELECT 1 FROM bookings
+         WHERE ((? IS NOT NULL AND staff_id=?) OR (? IS NULL AND business_id=? AND staff_id IS NULL))
+           AND date=? AND id!=?
+           AND status IN ('pending','upcoming','awaiting_arrival','in_progress')
+           AND start_time < ? AND end_time > ?
+       )`,
+    c.body.date, c.body.start, nextEnd, nextStatus, now(), b.id,
+    b.staff_id || null, b.staff_id || null, b.staff_id || null, b.business_id, c.body.date, b.id, nextEnd, c.body.start
+  );
+  if (!upd?.meta || upd.meta.changes !== 1) bad("That time is not available", 409);
   const reschedRows = [
     { label: "Service", value: b.service_name },
     { label: "Salon", value: b.business_name },
@@ -1943,12 +2063,14 @@ r("GET", "/api/business/staff", "business", "List staff", null, async (c) => {
     breaks: pj(s.breaks, []),
   }));
 });
-r("POST", "/api/business/staff", "business", "Add staff and generate their 4-digit login code", { name: "Chika", phone: "+2348011111111", title: "Stylist" }, async (c) => {
+r("POST", "/api/business/staff", "business", "Add staff and generate their one-time 24h login code", { name: "Chika", phone: "+2348011111111", title: "Stylist" }, async (c) => {
   need(c.body, "name"); const id = uid(), code = await genStaffCode(c);
   const phone = c.body.phone ? normPhone(c.body.phone) : null;
-  await c.run("INSERT INTO staff(id,business_id,name,phone,email,title,login_code) VALUES(?,?,?,?,?,?,?)", id, (await biz(c)).id, c.body.name, phone, c.body.email ? normEmail(c.body.email) : null, c.body.title || "", code);
-  if (phone) c.ctx.waitUntil(sendSMS(c.env, phone, "Your Trend staff login code is " + code));
-  return S({ id, login_code: code }, 201);
+  const ttlHours = Math.max(1, Math.min(72, Number(c.env.STAFF_CODE_TTL_HOURS) || 24));
+  const expires = Date.now() + ttlHours * 3600 * 1000;
+  await c.run("INSERT INTO staff(id,business_id,name,phone,email,title,login_code,login_code_expires,token_version) VALUES(?,?,?,?,?,?,?,?,1)", id, (await biz(c)).id, c.body.name, phone, c.body.email ? normEmail(c.body.email) : null, c.body.title || "", code, expires);
+  if (phone) c.ctx.waitUntil(sendSMS(c.env, phone, "Your one-time Trend staff login code is " + code + " (valid for " + ttlHours + "h)"));
+  return S({ id, login_code: code, expires_at: new Date(expires).toISOString() }, 201);
 });
 r("PUT", "/api/business/staff/:id", "business", "Update staff profile", { title: "Senior stylist" }, async (c) => {
   await ownStaff(c);
@@ -1958,8 +2080,21 @@ r("PUT", "/api/business/staff/:id", "business", "Update staff profile", { title:
   await patch(c, "staff", c.params.id, body, ["name", "phone", "email", "title", "image", "active"]);
   return { updated: true };
 });
-r("DELETE", "/api/business/staff/:id", "business", "Remove staff", null, async (c) => { await ownStaff(c); await c.run("UPDATE staff SET active=0,login_code=NULL WHERE id=?", c.params.id); return { removed: true }; });
-r("POST", "/api/business/staff/:id/new-code", "business", "Generate a new 4-digit login code for staff", null, async (c) => { await ownStaff(c); const code = await genStaffCode(c); await c.run("UPDATE staff SET login_code=? WHERE id=?", code, c.params.id); return { login_code: code }; });
+r("DELETE", "/api/business/staff/:id", "business", "Remove staff and revoke their active sessions immediately", null, async (c) => {
+  await ownStaff(c);
+  await c.run("UPDATE staff SET active=0,login_code=NULL,login_code_expires=NULL,token_version=COALESCE(token_version,1)+1 WHERE id=?", c.params.id);
+  await logSecurityEvent(c, "staff_deactivated", c.user.sub, { staff_id: c.params.id });
+  return { removed: true };
+});
+r("POST", "/api/business/staff/:id/new-code", "business", "Generate a new one-time 24h login code for staff", null, async (c) => {
+  await ownStaff(c);
+  const code = await genStaffCode(c);
+  const ttlHours = Math.max(1, Math.min(72, Number(c.env.STAFF_CODE_TTL_HOURS) || 24));
+  const expires = Date.now() + ttlHours * 3600 * 1000;
+  await c.run("UPDATE staff SET login_code=?,login_code_expires=? WHERE id=?", code, expires, c.params.id);
+  await logSecurityEvent(c, "staff_code_regenerated", c.user.sub, { staff_id: c.params.id });
+  return { login_code: code, expires_at: new Date(expires).toISOString() };
+});
 r("PUT", "/api/business/staff/:id/schedule", "business", "Set staff work schedule and breaks", { schedule: DAY, breaks: [["13:00", "14:00"]] }, async (c) => { await ownStaff(c); await patch(c, "staff", c.params.id, c.body, ["schedule", "breaks"]); return { updated: true }; });
 r("GET", "/api/business/portfolio", "business", "List portfolio uploads awaiting review (pass ?all=1 for all)", null, async (c) => {
   const showAll = c.q.get("all") === "1";
@@ -2126,13 +2261,41 @@ r("GET", "/api/messages", "any", "Messages with one person. Query: with (user id
 });
 r("POST", "/api/messages", "any", "Send a message, optionally with an uploaded media URL", { to: "USER_ID", body: "Hello!", media_url: "" }, async (c) => {
   need(c.body, "to");
+  await enforceRate(c, "msg_user", c.user.sub, 40, 5 * 60 * 1000);
   let toId = String(c.body.to);
-  const bz = await c.one("SELECT owner_id FROM businesses WHERE id=?", toId);
+  const bz = await c.one("SELECT id, owner_id FROM businesses WHERE id=?", toId);
   if (bz?.owner_id) toId = bz.owner_id;
   if (toId === c.user.sub) bad("Cannot message yourself", 400);
   if (!c.body.body && !c.body.media_url) bad("body or media_url required");
+  const mediaCheck = validateSafeMediaUrl(c.body.media_url);
+  if (!mediaCheck.ok) bad(mediaCheck.reason, 400);
+  // Allow messaging salons/business owners, trend_support, admins, existing threads, or booking/staff peers — block client-to-unrelated-client spam
+  const allowedPeer =
+    c.user.role === "admin" ||
+    toId === "trend_support" ||
+    Boolean(bz?.owner_id) ||
+    Boolean(await c.one("SELECT id FROM businesses WHERE owner_id=? LIMIT 1", toId)) ||
+    Boolean(await c.one("SELECT id FROM messages WHERE (sender_id=?1 AND recipient_id=?2) OR (sender_id=?2 AND recipient_id=?1) LIMIT 1", c.user.sub, toId)) ||
+    Boolean(
+      await c.one(
+        `SELECT bk.id FROM bookings bk JOIN businesses b ON b.id=bk.business_id
+         WHERE (bk.client_id=?1 AND (b.owner_id=?2 OR bk.staff_id=?2))
+            OR (bk.client_id=?2 AND (b.owner_id=?1 OR bk.staff_id=?1)) LIMIT 1`,
+        c.user.sub,
+        toId
+      )
+    ) ||
+    Boolean(
+      await c.one(
+        `SELECT st.id FROM staff st JOIN businesses b ON b.id=st.business_id
+         WHERE (b.owner_id=?1 AND st.id=?2) OR (b.owner_id=?2 AND st.id=?1) LIMIT 1`,
+        c.user.sub,
+        toId
+      )
+    );
+  if (!allowedPeer) bad("You can only message salons, staff, or users connected to your bookings", 403);
   const id = uid();
-  await c.run("INSERT INTO messages(id,sender_id,recipient_id,body,media_url) VALUES(?,?,?,?,?)", id, c.user.sub, toId, c.body.body || "", c.body.media_url || null);
+  await c.run("INSERT INTO messages(id,sender_id,recipient_id,body,media_url) VALUES(?,?,?,?,?)", id, c.user.sub, toId, c.body.body || "", mediaCheck.url);
   c.ctx.waitUntil(notify(c, toId, "message", "New message", (c.body.body || "Sent you media").slice(0, 80)));
   return S({ id, to: toId }, 201);
 });
@@ -2157,13 +2320,27 @@ r("GET", "/api/push/vapid-key", "-", "Get public VAPID key for Web Push subscrip
 r("POST", "/api/push/subscribe", "any", "Register a browser Web Push subscription for the signed-in user", { endpoint: "https://...", keys: { p256dh: "", auth: "" } }, async (c) => {
   await ensureSchemaUpgrades(c.env.DB);
   const endpoint = String(c.body?.endpoint || "").trim();
+  const checked = validatePushEndpoint(endpoint);
+  if (!checked.ok) {
+    await logSecurityEvent(c, "push_ssrf_blocked", c.user.sub, { reason: checked.reason });
+    bad(checked.reason, 400);
+  }
   const p256dh = String(c.body?.keys?.p256dh || c.body?.p256dh || "").trim();
   const auth = String(c.body?.keys?.auth || c.body?.auth || "").trim();
-  if (!endpoint) bad("Push subscription endpoint is required");
-  await c.run(
-    "INSERT INTO push_subscriptions(id,user_id,role,endpoint,p256dh,auth) VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
-    uid(), c.user.sub, c.user.role || "client", endpoint, p256dh, auth
-  );
+  const existing = await c.one("SELECT user_id FROM push_subscriptions WHERE endpoint=?", checked.url);
+  if (existing && existing.user_id !== c.user.sub) bad("Push subscription endpoint belongs to another account", 403);
+  try {
+    await c.run(
+      "INSERT INTO push_subscriptions(id,user_id,role,endpoint,p256dh,auth) VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
+      uid(), c.user.sub, c.user.role || "client", checked.url, p256dh, auth
+    );
+  } catch (err) {
+    if (!String(err?.message || err).includes("no column named id")) throw err;
+    await c.run(
+      "INSERT INTO push_subscriptions(endpoint,user_id,role,p256dh,auth) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
+      checked.url, c.user.sub, c.user.role || "client", p256dh, auth
+    );
+  }
   return S({ subscribed: true }, 201);
 });
 r("DELETE", "/api/push/subscribe", "any", "Unregister a browser Web Push subscription", { endpoint: "https://..." }, async (c) => {
@@ -2183,7 +2360,13 @@ const positiveAmount = (val) => {
   if (!Number.isFinite(n) || n <= 0) bad("amount must be a positive number");
   return n;
 };
-r("GET", "/api/payments/bank-details", "-", "Trend's bank account details for manual transfers", null, (c) => pj(c.env.BANK_DETAILS, {}));
+r("GET", "/api/payments/bank-details", "-", "Trend's bank account details for manual transfers", null, (c) => {
+  const details = pj(c.env.BANK_DETAILS, null);
+  if (!details || !details.account_number || details.account_number === "0000000000" || details.bank_name === "Your Bank") {
+    bad("Bank transfer details are not configured on the server", 503);
+  }
+  return details;
+});
 r("GET", "/api/payments/resolve-account", "business,admin", "Resolve Nigerian bank account name via Paystack when PAYSTACK_SECRET_KEY is configured", null, async (c) => {
   const acct = String(c.query.account_number || "").replace(/\D/g, "");
   const code = String(c.query.bank_code || "").trim();
@@ -2208,10 +2391,15 @@ r("GET", "/api/payments/resolve-account", "business,admin", "Resolve Nigerian ba
 r("POST", "/api/payments", "client", "Client submits a payment confirmation for a booking", { booking_id: "BOOKING_ID", amount: 15000, method: "transfer", reference: "TRF123", proof_url: "https://res.cloudinary.com/demo/image/upload/receipt.jpg" }, async (c) => {
   need(c.body, "booking_id", "amount");
   const amount = positiveAmount(c.body.amount);
+  const proofCheck = validateSafeMediaUrl(c.body.proof_url);
+  if (!proofCheck.ok) bad(proofCheck.reason, 400);
   const b = await loadBooking(c, c.body.booking_id), id = uid();
   if (["cancelled", "declined"].includes(b.status)) bad("Cannot pay for a cancelled or declined booking", 409);
+  if (Math.abs(amount - Number(b.price)) > 1) bad("Payment amount must match the booking price", 400);
+  const dup = await c.one("SELECT id, status FROM payments WHERE booking_id=? AND status IN ('pending','confirmed') LIMIT 1", b.id);
+  if (dup) bad("A payment for this booking is already " + dup.status, 409);
   const method = ["transfer", "card", "cash"].includes(c.body.method) ? c.body.method : "transfer";
-  await c.run("INSERT INTO payments(id,kind,booking_id,payer_id,business_id,amount,method,reference,proof_url) VALUES(?,?,?,?,?,?,?,?,?)", id, "client_payment", b.id, c.user.sub, b.business_id, amount, method, c.body.reference || "", c.body.proof_url || null);
+  await c.run("INSERT INTO payments(id,kind,booking_id,payer_id,business_id,amount,method,reference,proof_url,status) VALUES(?,?,?,?,?,?,?,?,?,'pending')", id, "client_payment", b.id, c.user.sub, b.business_id, amount, method, c.body.reference || "", proofCheck.url);
   return S({ id, status: "pending" }, 201);
 });
 r("POST", "/api/payments/cash", "business,staff", "Record a cash payment for a booking", { booking_id: "BOOKING_ID", amount: 15000 }, async (c) => {
@@ -2219,14 +2407,20 @@ r("POST", "/api/payments/cash", "business,staff", "Record a cash payment for a b
   const amount = positiveAmount(c.body.amount);
   const b = await loadBooking(c, c.body.booking_id), id = uid();
   if (["cancelled", "declined"].includes(b.status)) bad("Cannot record payment for a cancelled or declined booking", 409);
+  if (Math.abs(amount - Number(b.price)) > 1) bad("Cash payment amount must match the booking price", 400);
+  const dup = await c.one("SELECT id FROM payments WHERE booking_id=? AND status='confirmed' LIMIT 1", b.id);
+  if (dup) bad("Payment for this booking has already been confirmed", 409);
   await c.run("INSERT INTO payments(id,kind,booking_id,payer_id,business_id,amount,method,status) VALUES(?,?,?,?,?,?,?,?)", id, "client_payment", b.id, b.client_id, b.business_id, amount, "cash", "confirmed");
+  await logSecurityEvent(c, "cash_payment_recorded", c.user.sub, { booking_id: b.id, amount });
   return S({ id, status: "confirmed" }, 201);
 });
 r("POST", "/api/payments/business-report", "business", "Business reports a payment made to Trend", { amount: 5000, reference: "TRF999", proof_url: "https://res.cloudinary.com/demo/image/upload/proof.jpg" }, async (c) => {
   need(c.body, "amount");
   const amount = positiveAmount(c.body.amount);
+  const proofCheck = validateSafeMediaUrl(c.body.proof_url);
+  if (!proofCheck.ok) bad(proofCheck.reason, 400);
   const id = uid();
-  await c.run("INSERT INTO payments(id,kind,payer_id,business_id,amount,method,reference,proof_url) VALUES(?,?,?,?,?,?,?,?)", id, "business_remittance", c.user.sub, (await biz(c)).id, amount, "transfer", c.body.reference || "", c.body.proof_url || null);
+  await c.run("INSERT INTO payments(id,kind,payer_id,business_id,amount,method,reference,proof_url,status) VALUES(?,?,?,?,?,?,?,?,'pending')", id, "business_remittance", c.user.sub, (await biz(c)).id, amount, "transfer", c.body.reference || "", proofCheck.url);
   return S({ id, status: "pending" }, 201);
 });
 r("GET", "/api/payments", "client,business,admin", "List payments. Query: status (pending, confirmed, incomplete, unsuccessful)", null, async (c) => {
@@ -2235,8 +2429,10 @@ r("GET", "/api/payments", "client,business,admin", "List payments. Query: status
 });
 r("POST", "/api/payments/:id/verify", "admin", "Admin sets verification status after checking the bank", { status: "confirmed" }, async (c) => {
   if (!["confirmed", "incomplete", "unsuccessful"].includes(c.body.status)) bad("status must be confirmed, incomplete or unsuccessful");
-  const res = await c.run("UPDATE payments SET status=?,verified_at=? WHERE id=?", c.body.status, now(), c.params.id);
-  if (!res?.meta?.changes) bad("Payment not found", 404);
+  const existing = await c.one("SELECT status FROM payments WHERE id=?", c.params.id);
+  if (!existing) bad("Payment not found", 404);
+  if (existing.status === "confirmed") bad("Payment is already confirmed and cannot be modified", 409);
+  await c.run("UPDATE payments SET status=?,verified_at=? WHERE id=?", c.body.status, now(), c.params.id);
   await auditLog(c, "payment_verified", "payment", c.params.id, `Status set to ${c.body.status}`);
   return { updated: true };
 });
@@ -2845,8 +3041,11 @@ r("POST", "/api/admin/auth/login", "-", "Admin Console login against isolated ad
   const rawEmail = c.body.email || c.body.identifier;
   if (!rawEmail || !c.body.password) bad("Email and password are required");
   const cleanEmail = normEmail(rawEmail);
+  await enforceRate(c, "admin_login_ip", getClientIp(c.req), 10, 15 * 60 * 1000);
+  await enforceRate(c, "admin_login_acct", cleanEmail, 6, 15 * 60 * 1000);
   const a = await c.one("SELECT * FROM admin_accounts WHERE LOWER(email)=?", cleanEmail);
-  if (!a || !a.salt || !a.password_hash || a.password_hash !== (await hashPw(c.body.password, a.salt))) {
+  if (!a || !a.salt || !a.password_hash || !timingSafeEqualStr(a.password_hash, await hashPw(c.body.password, a.salt))) {
+    await logSecurityEvent(c, "admin_login_failed", null, { email: cleanEmail });
     bad("Invalid admin email or password", 401);
   }
   if (!a.active) bad("This admin account has been suspended", 403);
@@ -4573,12 +4772,21 @@ export default {
       ctx.waitUntil(Promise.all([evaluateThresholdAlerts(env), sendUpcomingBookingReminders(env)]));
     }
   },
-  async fetch(req, env, ctx) {
-    if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
+  async fetch(req, env, ctx = { waitUntil: () => {} }) {
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: { ...SECURITY_HEADERS, ...buildCorsHeaders(req, env) } });
+    }
     const reqStart = Date.now();
+    const requestId = uid();
     const url = new URL(req.url), p = url.pathname;
-    if (p === "/" || p === "/docs") return new Response(DOCS_HTML, { headers: { "content-type": "text/html;charset=utf-8" } });
-    if (p === "/api/_routes") return J(routes.map(({ method, path, auth, summary, example, file }) => ({ method, path, auth, summary, example, file: !!file })));
+    if (p === "/" || p === "/docs") {
+      if (!isDevEnv(env)) return makeJson(req, env, { error: "Not found" }, 404, { "x-request-id": requestId });
+      return new Response(DOCS_HTML, { headers: { "content-type": "text/html;charset=utf-8", ...SECURITY_HEADERS } });
+    }
+    if (p === "/api/_routes") {
+      if (!isDevEnv(env)) return makeJson(req, env, { error: "Not found" }, 404, { "x-request-id": requestId });
+      return makeJson(req, env, routes.map(({ method, path, auth, summary, example, file }) => ({ method, path, auth, summary, example, file: !!file })), 200, { "x-request-id": requestId });
+    }
     const logTelemetry = (routePath, status, errMsg = "") => {
       if (!p.startsWith("/api/") || p === "/api/analytics/batch" || p.startsWith("/api/admin/health")) return;
       const ms = Date.now() - reqStart;
@@ -4595,24 +4803,34 @@ export default {
       for (const x of routes) {
         if (x.method !== req.method) continue; const m = p.match(x.re); if (!m) continue;
         matchedPath = x.path;
-        const c = { env, ctx, req, q: url.searchParams, params: m.groups || {}, body: {}, user: null, admin: null };
+        const c = { env, ctx, req, q: url.searchParams, params: m.groups || {}, body: {}, user: null, admin: null, requestId };
         c.all = async (s, ...a) => (await env.DB.prepare(s).bind(...a).all()).results;
         c.one = (s, ...a) => env.DB.prepare(s).bind(...a).first();
         c.run = (s, ...a) => env.DB.prepare(s).bind(...a).run();
         if (x.auth !== "-") {
           c.user = await verifyJWT(env, (req.headers.get("authorization") || "").replace(/^Bearer /i, ""));
           if (!c.user) bad("Sign in required. Send Authorization: Bearer <token>", 401);
+          if (c.user.jti) {
+            const rev = await c.one("SELECT jti FROM revoked_tokens WHERE jti=?", c.user.jti);
+            if (rev) bad("Session has been revoked. Please sign in again.", 401);
+          }
           if (!can(x.auth, c.user.role)) bad("This route is for: " + x.auth, 403);
           if (c.user.role === "admin") {
             const activeAdmin = await c.one("SELECT id, name, email, is_main_admin, active, last_login_at, created_at FROM admin_accounts WHERE id=? AND active=1", c.user.sub);
             if (!activeAdmin) bad("Admin session revoked or suspended", 401);
             c.admin = activeAdmin;
           } else if (c.user.role === "staff") {
-            const activeStaff = await c.one("SELECT id FROM staff WHERE id=? AND active=1", c.user.sub);
+            const activeStaff = await c.one("SELECT id, token_version FROM staff WHERE id=? AND active=1", c.user.sub);
             if (!activeStaff) bad("Staff session revoked or inactive", 401);
+            if (c.user.ver && activeStaff.token_version && Number(c.user.ver) !== Number(activeStaff.token_version)) {
+              bad("Staff session revoked. Please sign in again.", 401);
+            }
           } else {
-            const activeUser = await c.one("SELECT id FROM users WHERE id=?", c.user.sub);
+            const activeUser = await c.one("SELECT id, token_version FROM users WHERE id=?", c.user.sub);
             if (!activeUser) bad("Account no longer exists", 401);
+            if (c.user.ver && activeUser.token_version && Number(c.user.ver) !== Number(activeUser.token_version)) {
+              bad("Session expired after password change. Please sign in again.", 401);
+            }
           }
         }
         if (["POST", "PUT", "DELETE"].includes(req.method) && !x.file && (req.headers.get("content-type") || "").includes("json")) {
@@ -4628,18 +4846,19 @@ export default {
         const status = out && typeof out === "object" && !Array.isArray(out) && typeof out.__status === "number" ? out.__status : 200;
         logTelemetry(matchedPath, status);
         if (out && typeof out === "object" && !Array.isArray(out) && typeof out.__status === "number") {
-          return J(out.data, out.__status);
+          return makeJson(req, env, out.data, out.__status, { "x-request-id": requestId });
         }
-        return J(out, 200);
+        return makeJson(req, env, out, 200, { "x-request-id": requestId });
       }
-      return J({ error: "Route not found: " + req.method + " " + p }, 404);
+      return makeJson(req, env, { error: "Route not found" }, 404, { "x-request-id": requestId });
     } catch (e) {
       if (e instanceof E) {
         logTelemetry(matchedPath, e.s, e.message);
-        return J({ error: e.message }, e.s);
+        return makeJson(req, env, { error: e.message, request_id: requestId }, e.s, { "x-request-id": requestId, ...(e.extra || {}) });
       }
       logTelemetry(matchedPath, 500, e?.message || e);
-      console.error(e); return J({ error: "Server error", detail: String(e.message || e) }, 500);
+      console.error(JSON.stringify({ level: "error", request_id: requestId, path: p, method: req.method, message: String(e?.message || e) }));
+      return makeJson(req, env, { error: "Internal server error", request_id: requestId }, 500, { "x-request-id": requestId });
     }
   },
 };
