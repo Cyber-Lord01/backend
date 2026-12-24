@@ -2,24 +2,30 @@ name = "backend"
 main = "src/index.js"
 compatibility_date = "2024-11-01"
 
+[triggers]
+# 20:00 UTC = 21:00 (9:00 PM) WAT daily executive summary; every 30 min for threshold alerts
+crons = ["0 20 * * *", "*/30 * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "trend-db"
-database_id = "6e5c1395-713a-4cc2-8c01-83d9d913be43"
+database_id = "07dbe82c-f714-45cd-9a29-38cd369c697e"
 
-
+[ai]
+binding = "AI"
 
 [vars]
-ENVIRONMENT = "dev"            # "dev" returns OTP codes in responses. Set to "prod" when live.
-COMMISSION_PCT = "10"
+ENVIRONMENT = "prod"            # "dev" returns OTP codes in responses. Set to "prod" when live.
+COMMISSION_PCT = "5"
 TERMII_SENDER_ID = "Trend"
-BREVO_SENDER = "no-reply@trend.org.ng"
+BREVO_SENDER = "trendbeautyservice@gmail.com"
 BANK_DETAILS = '{"bank_name":"Your Bank","account_number":"0000000000","account_name":"Trend Ltd"}'
-FIREBASE_PROJECT_ID = "trend-c0a80"
-CLOUDINARY_CLOUD_NAME = "ekzfyvi0"
-CLOUDINARY_API_KEY = "265991349975294"
+FIREBASE_PROJECT_ID = "trend-beauty-27235"
+CLOUDINARY_CLOUD_NAME = "m03y5bh4"
+CLOUDINARY_API_KEY = "491797772892979"
 
-# Secrets (never put in this file):
+# Required Secrets (set via Cloudflare Dashboard or wrangler secret put — never commit values):
 #   wrangler secret put JWT_SECRET
+#   wrangler secret put CLOUDINARY_API_SECRET
 #   wrangler secret put TERMII_API_KEY
 #   wrangler secret put BREVO_API_KEY
