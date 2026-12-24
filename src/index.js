@@ -179,6 +179,8 @@ async function ensureSchemaUpgrades(db) {
     "ALTER TABLE services ADD COLUMN audience TEXT DEFAULT ''",
     "ALTER TABLE services ADD COLUMN style_types TEXT DEFAULT ''",
     "ALTER TABLE services ADD COLUMN service_type TEXT DEFAULT 'In-Person'",
+    "ALTER TABLE services ADD COLUMN home_service_price INTEGER DEFAULT 0",
+    "ALTER TABLE services ADD COLUMN in_person_price INTEGER DEFAULT 0",
     "ALTER TABLE bookings ADD COLUMN reminder_sent INTEGER DEFAULT 0",
     "INSERT OR IGNORE INTO platform_settings(key,value) VALUES('ai_agent_enabled','1')",
     "CREATE TABLE IF NOT EXISTS alert_rules(key TEXT PRIMARY KEY, label TEXT NOT NULL, description TEXT DEFAULT '', enabled INTEGER DEFAULT 1, recipient_email TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP)",
@@ -2017,13 +2019,15 @@ r("POST", "/api/business/services", "business", "Add a service or package, with 
   if (!Number.isFinite(duration) || duration <= 0) bad("duration must be greater than 0");
   const bz = await biz(c), id = uid();
   await c.run(
-    "INSERT INTO services(id,business_id,category,name,description,price,duration,kind,images,service_time_details,maintenance,audience,style_types,service_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT INTO services(id,business_id,category,name,description,price,duration,kind,images,service_time_details,maintenance,audience,style_types,service_type,home_service_price,in_person_price) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     id, bz.id, b.category || bz.category, b.name, b.description || "", price, Math.round(duration), b.kind || "service", JSON.stringify(b.images || []),
     String(b.service_time_details || "").trim().slice(0, 400),
     String(b.maintenance || "").trim().slice(0, 240),
     String(b.audience || "").trim().slice(0, 240),
     String(b.style_types || "").trim().slice(0, 400),
-    String(b.service_type || "In-Person").trim().slice(0, 64)
+    String(b.service_type || "In-Person").trim().slice(0, 64),
+    Math.max(0, Number(b.home_service_price) || 0),
+    Math.max(0, Number(b.in_person_price) || 0)
   );
   for (const a of b.addons || []) await c.run("INSERT INTO addons(id,service_id,name,price,duration,image) VALUES(?,?,?,?,?,?)", uid(), id, a.name, Math.max(0, Number(a.price) || 0), Math.max(0, Number(a.duration) || 0), String(a.image || ""));
   return S({ id }, 201);
@@ -2032,7 +2036,7 @@ const ownSvc = async (c) => (await c.one("SELECT * FROM services WHERE id=? AND 
 r("PUT", "/api/business/services/:id", "business", "Update a service", { price: 16000, active: 1 }, async (c) => {
   await ensureSchemaUpgrades(c.env.DB);
   await ownSvc(c);
-  await patch(c, "services", c.params.id, c.body, ["name", "category", "description", "price", "duration", "kind", "images", "active", "service_time_details", "maintenance", "audience", "style_types", "service_type"]);
+  await patch(c, "services", c.params.id, c.body, ["name", "category", "description", "price", "duration", "kind", "images", "active", "service_time_details", "maintenance", "audience", "style_types", "service_type", "home_service_price", "in_person_price"]);
   return { updated: true };
 });
 r("DELETE", "/api/business/services/:id", "business", "Soft-delete a service (preserves booking history)", null, async (c) => { await ownSvc(c); await c.run("UPDATE services SET active=0 WHERE id=?", c.params.id); return { deleted: true }; });
