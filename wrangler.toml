@@ -15,11 +15,25 @@ database_id = "07dbe82c-f714-45cd-9a29-38cd369c697e"
 binding = "AI"
 
 [vars]
-ENVIRONMENT = "prod"            # "dev" returns OTP codes in responses. Set to "prod" when live.
+ENVIRONMENT = "prod"
 COMMISSION_PCT = "5"
 TERMII_SENDER_ID = "Trend"
 BREVO_SENDER = "trendbeautyservice@gmail.com"
-BANK_DETAILS = '{"bank_name":"Your Bank","account_number":"0000000000","account_name":"Trend Ltd"}'
+ALLOWED_ORIGINS = "https://trend.org.ng,https://www.trend.org.ng,https://admin.trend.org.ng"
+# Configure real BANK_DETAILS via `wrangler secret put BANK_DETAILS` (placeholder 0000000000 removed)
+FIREBASE_PROJECT_ID = "trend-beauty-27235"
+CLOUDINARY_CLOUD_NAME = "m03y5bh4"
+CLOUDINARY_API_KEY = "491797772892979"
+
+# Staging environment (create isolated D1 via `wrangler d1 create trend-db-staging` and populate database_id before deploying)
+[env.staging]
+name = "backend-staging"
+[env.staging.vars]
+ENVIRONMENT = "staging"
+COMMISSION_PCT = "5"
+TERMII_SENDER_ID = "Trend"
+BREVO_SENDER = "trendbeautyservice@gmail.com"
+ALLOWED_ORIGINS = "https://staging.trend.org.ng,http://localhost:8081,http://localhost:5173"
 FIREBASE_PROJECT_ID = "trend-beauty-27235"
 CLOUDINARY_CLOUD_NAME = "m03y5bh4"
 CLOUDINARY_API_KEY = "491797772892979"
@@ -27,7 +41,9 @@ CLOUDINARY_API_KEY = "491797772892979"
 # Required Secrets (set via Cloudflare Dashboard or wrangler secret put — never commit values):
 #   wrangler secret put JWT_SECRET
 #   wrangler secret put CLOUDINARY_API_SECRET
+#   wrangler secret put BANK_DETAILS
 #   wrangler secret put TERMII_API_KEY
 #   wrangler secret put BREVO_API_KEY
 #   wrangler secret put VAPID_PUBLIC_KEY
 #   wrangler secret put VAPID_PRIVATE_KEY
+#   wrangler secret put PAYSTACK_SECRET_KEY
