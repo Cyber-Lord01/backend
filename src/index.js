@@ -1,4 +1,5 @@
 import { DOCS_HTML } from "./docs.js";
+import { sendWebPush } from "./webpush.js";
 import {
   SECURITY_HEADERS,
   buildCorsHeaders,
@@ -466,6 +467,18 @@ async function notify(c, userId, type, title, body, emailHtml = null) {
       );
     } catch { /* non-fatal */ }
   }
+  try {
+    const subs = await c.all("SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?", userId);
+    if (subs.length) {
+      const payload = { title: "TREND - " + title, body, url: "/", tag: type };
+      const results = await Promise.all(subs.map(async (sub) => {
+        const r = await sendWebPush(c.env, sub, payload);
+        if (r === "gone") await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
+        return r;
+      }));
+      if (results.includes("sent")) d.push("push:sent");
+    }
+  } catch { /* push is best-effort */ }
   await c.run("INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)", uid(), userId, type, title, body, d.join(",") || "in_app");
 }
 async function otp(c, rawTarget, purpose) {
