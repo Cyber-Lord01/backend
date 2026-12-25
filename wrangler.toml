@@ -19,7 +19,7 @@ ENVIRONMENT = "prod"
 COMMISSION_PCT = "5"
 TERMII_SENDER_ID = "Trend"
 BREVO_SENDER = "trendbeautyservice@gmail.com"
-ALLOWED_ORIGINS = "https://trend.org.ng,https://www.trend.org.ng,https://admin.trend.org.ng"
+ALLOWED_ORIGINS = "https://trend.org.ng,https://www.trend.org.ng,https://admin.trend.org.ng,https://trend-admin-console.trend-api.workers.dev"
 # Configure real BANK_DETAILS via `wrangler secret put BANK_DETAILS` (placeholder 0000000000 removed)
 FIREBASE_PROJECT_ID = "trend-beauty-27235"
 CLOUDINARY_CLOUD_NAME = "m03y5bh4"

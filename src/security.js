@@ -6,6 +6,7 @@ const PROD_ALLOWED_ORIGINS = new Set([
   "https://trend.org.ng",
   "https://www.trend.org.ng",
   "https://admin.trend.org.ng",
+  "https://trend-admin-console.trend-api.workers.dev",
 ]);
 
 const PUSH_HOST_EXACT = new Set([
