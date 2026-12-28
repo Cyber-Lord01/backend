@@ -4128,6 +4128,18 @@ async function notifyAdminMessage(c, userId, title, body, { sendEmailFlag = fals
       channels.push("email:" + r);
     }
   }
+  try {
+    const subs = await c.all("SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?", userId);
+    if (subs.length) {
+      const payload = { title, body, url: "/", tag: "admin_message" };
+      const results = await Promise.all(subs.map(async (sub) => {
+        const r = await sendWebPush(c.env, sub, payload);
+        if (r === "gone") await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
+        return r;
+      }));
+      if (results.includes("sent")) channels.push("push:sent");
+    }
+  } catch { /* push is best-effort */ }
   await c.run(
     "INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)",
     uid(), userId, "admin_message", title, body, channels.join(",")
