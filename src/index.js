@@ -183,6 +183,7 @@ async function ensureSchemaUpgrades(db) {
     "ALTER TABLE services ADD COLUMN home_service_price INTEGER DEFAULT 0",
     "ALTER TABLE services ADD COLUMN in_person_price INTEGER DEFAULT 0",
     "ALTER TABLE bookings ADD COLUMN reminder_sent INTEGER DEFAULT 0",
+    "ALTER TABLE bookings ADD COLUMN reschedule_request TEXT DEFAULT NULL",
     "INSERT OR IGNORE INTO platform_settings(key,value) VALUES('ai_agent_enabled','1')",
     "CREATE TABLE IF NOT EXISTS alert_rules(key TEXT PRIMARY KEY, label TEXT NOT NULL, description TEXT DEFAULT '', enabled INTEGER DEFAULT 1, recipient_email TEXT DEFAULT '', updated_at TEXT DEFAULT CURRENT_TIMESTAMP)",
     `INSERT OR IGNORE INTO alert_rules(key,label,description,enabled,recipient_email) VALUES('payment_failure_rate','Payment Failure Rate > 5%','Notify via Brevo Email immediately when failed checkouts spike',1,'${MAIN_ADMIN_EMAIL}')`,
@@ -1942,6 +1943,87 @@ r("POST", "/api/bookings/:id/reschedule", "client,business", "Move a booking to 
     c.ctx.waitUntil(notify(c, p.id, "rescheduled", "Booking Rescheduled", `${b.service_name} moved to ${c.body.date} at ${c.body.start}.`, html));
   }
   return { rescheduled: true, status: nextStatus };
+});
+r("POST", "/api/bookings/:id/reschedule-request", "business,staff", "Request a booking reschedule (time, date, or both) with a 3-minute client response window", { date: "2026-12-06", start: "11:00" }, async (c) => {
+  await ensureSchemaUpgrades(c.env.DB);
+  const b = await loadBooking(c, c.params.id);
+  if (!["pending", "upcoming"].includes(b.status)) bad("Only pending or upcoming bookings can be rescheduled", 409);
+  const newDate = String(c.body?.date || b.date).trim();
+  const newStart = String(c.body?.start || b.start_time).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(newDate)) bad("Invalid date format (YYYY-MM-DD)");
+  if (!/^\d{2}:\d{2}$/.test(newStart)) bad("Invalid start time format (HH:MM)");
+  const dateChanged = newDate !== b.date;
+  const timeChanged = newStart !== b.start_time;
+  if (!dateChanged && !timeChanged) bad("Please select a new date or time");
+  const pattern = dateChanged && timeChanged ? "both" : dateChanged ? "date" : "time";
+  const existingReq = pj(b.reschedule_request, null);
+  if (existingReq && Number(existingReq.expires_at) > Date.now()) bad("A reschedule request is already pending", 409);
+  const requestedAt = Date.now();
+  const expiresAt = requestedAt + 3 * 60 * 1000;
+  const reqObj = { date: newDate, start: newStart, pattern, requested_by: c.user.sub, requested_at: requestedAt, expires_at: expiresAt };
+  await c.run("UPDATE bookings SET reschedule_request=?, updated_at=? WHERE id=?", JSON.stringify(reqObj), now(), b.id);
+  const caption =
+    pattern === "both"
+      ? `${b.business_name} requested to reschedule your ${b.service_name} appointment to ${newDate} at ${newStart}.`
+      : pattern === "date"
+        ? `${b.business_name} requested a date change for your ${b.service_name} appointment to ${newDate}.`
+        : `${b.business_name} requested a time change for your ${b.service_name} appointment to ${newStart}.`;
+  const title = pattern === "both" ? "Reschedule Date & Time Request" : pattern === "date" ? "Reschedule Date Request" : "Reschedule Time Request";
+  if (b.client_id) c.ctx.waitUntil(notify(c, b.client_id, "reschedule_requested", title, caption));
+  return { requested: true, reschedule_request: reqObj };
+});
+r("POST", "/api/bookings/:id/reschedule-undo", "business,staff", "Retract a pending reschedule request", {}, async (c) => {
+  await ensureSchemaUpgrades(c.env.DB);
+  const b = await loadBooking(c, c.params.id);
+  await c.run("UPDATE bookings SET reschedule_request=NULL, updated_at=? WHERE id=?", now(), b.id);
+  return { undone: true };
+});
+r("POST", "/api/bookings/:id/reschedule-respond", "client", "Accept or decline a provider reschedule request", { accept: true }, async (c) => {
+  await ensureSchemaUpgrades(c.env.DB);
+  const b = await loadBooking(c, c.params.id);
+  const reqObj = pj(b.reschedule_request, null);
+  if (!reqObj) bad("No pending reschedule request", 404);
+  if (Number(reqObj.expires_at) < Date.now()) {
+    await c.run("UPDATE bookings SET reschedule_request=NULL, updated_at=? WHERE id=?", now(), b.id);
+    bad("Reschedule request has expired", 410);
+  }
+  const accept = Boolean(c.body?.accept);
+  const recipients = [b.owner_id, b.staff_id].filter((id, i, arr) => id && arr.indexOf(id) === i);
+  if (accept) {
+    const dur = Math.max(15, mins(b.end_time) - mins(b.start_time));
+    const nextEnd = hm(mins(reqObj.start) + dur);
+    await c.run(
+      "UPDATE bookings SET date=?, start_time=?, end_time=?, reschedule_request=NULL, reminder_sent=0, updated_at=? WHERE id=?",
+      reqObj.date, reqObj.start, nextEnd, now(), b.id
+    );
+    for (const rid of recipients) {
+      c.ctx.waitUntil(notify(c, rid, "reschedule_accepted", "Reschedule request accepted", `${b.client_name || "Client"} appointment information has been updated.`));
+    }
+    return { accepted: true, date: reqObj.date, start: reqObj.start };
+  }
+  await c.run("UPDATE bookings SET reschedule_request=NULL, updated_at=? WHERE id=?", now(), b.id);
+  const patternWord = reqObj.pattern === "time" ? "time" : reqObj.pattern === "both" ? "date and time" : "date";
+  for (const rid of recipients) {
+    c.ctx.waitUntil(notify(c, rid, "reschedule_declined", "Reschedule request declined", `${b.client_name || "Client"} Declined ${b.business_name || "salon"} reschedule appointment ${patternWord}.`));
+  }
+  return { accepted: false };
+});
+r("POST", "/api/bookings/:id/send-notice", "client,business,staff", "Send a push notice for a booking", { message: "Hello am on my way" }, async (c) => {
+  const b = await loadBooking(c, c.params.id);
+  const msg = String(c.body?.message || "").trim().slice(0, 200);
+  if (c.user.role === "client") {
+    const text = msg || "Hello am on my way";
+    const recipients = [b.owner_id, b.staff_id].filter((id, i, arr) => id && arr.indexOf(id) === i);
+    for (const rid of recipients) {
+      c.ctx.waitUntil(notify(c, rid, "client_notice", `Notice from ${b.client_name || "Client"}`, text));
+    }
+    return { sent: true, recipients: recipients.length };
+  }
+  const text = msg || `${b.business_name || "Your salon"} sent you an urgent reminder for your appointment.`;
+  if (b.client_id) {
+    c.ctx.waitUntil(notify(c, b.client_id, "provider_notice", `Notice from ${b.business_name || "TREND"}`, text));
+  }
+  return { sent: true, recipients: b.client_id ? 1 : 0 };
 });
 
 // 3. Business platform
