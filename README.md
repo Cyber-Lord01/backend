@@ -22,3 +22,5 @@ Backend for the Trend platform. Open `/docs` on the deployed Worker to see and t
 ## Local dev
 `npm install && npx wrangler d1 execute trend-db --local --file=schema.sql && npx wrangler dev`
 Put local secrets in `.dev.vars` (not committed): `JWT_SECRET=...`
+
+<!-- Auto-deployed via Cloudflare Workers Builds -->
