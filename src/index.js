@@ -1,5 +1,5 @@
 import { DOCS_HTML } from "./docs.js";
-import { sendWebPush } from "./webpush.js";
+import { sendWebPush, sendWebPushDetailed } from "./webpush.js";
 import {
   SECURITY_HEADERS,
   buildCorsHeaders,
@@ -441,6 +441,76 @@ function renderTrendEmailHtml({ title, badge = "Booking Update", intro = "", row
   </table></body></html>`;
 }
 
+function resolveNotificationUrl(type, role) {
+  const t = String(type || "").toLowerCase();
+  const r = String(role || "client").toLowerCase();
+  if (r === "staff") {
+    if (t === "message" || t === "admin_message") return "/partner/staff-messages";
+    return "/partner/staff";
+  }
+  if (r === "business") {
+    if (t === "message" || t === "admin_message") return "/partner/messages";
+    if (t.includes("booking") || t.includes("reschedule") || t.includes("notice")) return "/partner/appointments";
+    return "/partner/dashboard";
+  }
+  if (t === "message" || t === "admin_message") return "/home/messages";
+  if (t.includes("booking") || t.includes("reschedule") || t.includes("notice")) return "/home/bookings";
+  return "/home";
+}
+
+async function deliverUserWebPush(c, userId, type, title, body, { enforcePref = true } = {}) {
+  const summary = { sent: 0, gone: 0, failed: 0, total: 0, skipped: false, reason: null };
+  try {
+    if (enforcePref) {
+      const u = await c.one("SELECT settings FROM users WHERE id=?", userId);
+      const s = pj(u?.settings, {});
+      if (s.push === false) {
+        summary.skipped = true;
+        summary.reason = "disabled_by_user";
+        return summary;
+      }
+    }
+    const subs = await c.all("SELECT endpoint,p256dh,auth,role FROM push_subscriptions WHERE user_id=?", userId);
+    summary.total = subs.length;
+    if (!subs.length) return summary;
+
+    const t0 = Date.now();
+    const results = await Promise.all(
+      subs.map(async (sub) => {
+        const url = resolveNotificationUrl(type, sub.role);
+        const payload = { title, body, url, tag: String(type || "trend-update") };
+        const res = await sendWebPushDetailed(c.env, sub, payload);
+        if (res.status === "gone") {
+          await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
+        }
+        return res;
+      })
+    );
+    for (const r of results) {
+      if (r.status === "sent") summary.sent++;
+      else if (r.status === "gone") summary.gone++;
+      else summary.failed++;
+    }
+    const firstErr = results.find((r) => r.status === "failed");
+    if (firstErr) summary.reason = firstErr.reason || String(firstErr.httpStatus || "failed");
+    try {
+      await c.run(
+        "INSERT INTO api_telemetry(id,method,path,status,latency_ms,service,error_msg) VALUES(?,?,?,?,?,'webpush',?)",
+        uid(),
+        "PUSH",
+        String(type || "update"),
+        summary.sent > 0 ? 200 : summary.failed > 0 ? 502 : 410,
+        Date.now() - t0,
+        `sent=${summary.sent},gone=${summary.gone},failed=${summary.failed}${summary.reason ? ",err=" + summary.reason : ""}`
+      );
+    } catch { /* non-fatal */ }
+  } catch (e) {
+    summary.failed++;
+    summary.reason = String(e?.message || e).slice(0, 80);
+  }
+  return summary;
+}
+
 async function notify(c, userId, type, title, body, emailHtml = null) {
   const u = await c.one("SELECT email,phone,settings FROM users WHERE id=?", userId) || await c.one("SELECT email,phone,'{}' settings FROM staff WHERE id=?", userId);
   if (!u) return;
@@ -468,18 +538,10 @@ async function notify(c, userId, type, title, body, emailHtml = null) {
       );
     } catch { /* non-fatal */ }
   }
-  try {
-    const subs = await c.all("SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?", userId);
-    if (subs.length) {
-      const payload = { title: "TREND - " + title, body, url: "/", tag: type };
-      const results = await Promise.all(subs.map(async (sub) => {
-        const r = await sendWebPush(c.env, sub, payload);
-        if (r === "gone") await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
-        return r;
-      }));
-      if (results.includes("sent")) d.push("push:sent");
-    }
-  } catch { /* push is best-effort */ }
+  const pushSummary = await deliverUserWebPush(c, userId, type, "TREND - " + title, body, { enforcePref: true });
+  if (pushSummary.sent > 0) d.push("push:sent");
+  else if (pushSummary.skipped) d.push("push:disabled");
+  else if (pushSummary.failed > 0) d.push("push:failed:" + (pushSummary.reason || "error"));
   await c.run("INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)", uid(), userId, type, title, body, d.join(",") || "in_app");
 }
 async function otp(c, rawTarget, purpose) {
@@ -2400,12 +2462,13 @@ r("POST", "/api/messages", "any", "Send a message, optionally with an uploaded m
 });
 r("GET", "/api/notifications", "any", "My notifications", null, (c) => c.all("SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100", c.user.sub));
 r("POST", "/api/notifications/:id/read", "any", "Mark a notification as read", null, async (c) => { await c.run("UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?", c.params.id, c.user.sub); return { read: true }; });
-r("PUT", "/api/settings/notifications", "client,business", "Set notification preferences", { sms: true, email: true }, async (c) => {
+r("PUT", "/api/settings/notifications", "client,business", "Set notification preferences", { push: true, sms: true, email: true }, async (c) => {
   const u = await c.one("SELECT settings FROM users WHERE id=?", c.user.sub);
   const existing = pj(u?.settings, {});
   const merged = {
     ...existing,
     ...(c.body && typeof c.body === "object" ? c.body : {}),
+    push: c.body?.push !== undefined ? Boolean(c.body.push) : (existing.push !== false),
     sms: c.body?.sms !== undefined ? Boolean(c.body.sms) : (existing.sms !== false),
     email: c.body?.email !== undefined ? Boolean(c.body.email) : (existing.email !== false),
   };
@@ -2414,8 +2477,27 @@ r("PUT", "/api/settings/notifications", "client,business", "Set notification pre
 });
 r("GET", "/api/push/vapid-key", "-", "Get public VAPID key for Web Push subscriptions", null, (c) => ({
   publicKey: c.env.VAPID_PUBLIC_KEY || "",
-  configured: Boolean(c.env.VAPID_PUBLIC_KEY),
+  configured: Boolean(c.env.VAPID_PUBLIC_KEY && c.env.VAPID_PRIVATE_KEY),
 }));
+r("GET", "/api/push/status", "any", "Get Web Push configuration and current user's subscription count", null, async (c) => {
+  await ensureSchemaUpgrades(c.env.DB);
+  const row = await c.one("SELECT COUNT(*) n FROM push_subscriptions WHERE user_id=?", c.user.sub);
+  const u = await c.one("SELECT settings FROM users WHERE id=?", c.user.sub);
+  const s = pj(u?.settings, {});
+  return {
+    configured: Boolean(c.env.VAPID_PUBLIC_KEY && c.env.VAPID_PRIVATE_KEY),
+    subscriptionCount: Number(row?.n || 0),
+    pushEnabled: s.push !== false,
+  };
+});
+r("POST", "/api/push/test", "any", "Send a real test Web Push to the authenticated user's own registered devices", { title: "TREND Test", body: "Push notifications are active on this device." }, async (c) => {
+  await ensureSchemaUpgrades(c.env.DB);
+  await enforceRate(c, "push_test", c.user.sub, 5, 60 * 1000);
+  const title = String(c.body?.title || "TREND Test Notification").trim().slice(0, 80);
+  const body = String(c.body?.body || "Push notifications are active on this device.").trim().slice(0, 200);
+  const result = await deliverUserWebPush(c, c.user.sub, "push_test", title, body, { enforcePref: false });
+  return result;
+});
 r("POST", "/api/push/subscribe", "any", "Register a browser Web Push subscription for the signed-in user", { endpoint: "https://...", keys: { p256dh: "", auth: "" } }, async (c) => {
   await ensureSchemaUpgrades(c.env.DB);
   const endpoint = String(c.body?.endpoint || "").trim();
@@ -4128,18 +4210,9 @@ async function notifyAdminMessage(c, userId, title, body, { sendEmailFlag = fals
       channels.push("email:" + r);
     }
   }
-  try {
-    const subs = await c.all("SELECT endpoint,p256dh,auth FROM push_subscriptions WHERE user_id=?", userId);
-    if (subs.length) {
-      const payload = { title, body, url: "/", tag: "admin_message" };
-      const results = await Promise.all(subs.map(async (sub) => {
-        const r = await sendWebPush(c.env, sub, payload);
-        if (r === "gone") await c.run("DELETE FROM push_subscriptions WHERE endpoint=?", sub.endpoint);
-        return r;
-      }));
-      if (results.includes("sent")) channels.push("push:sent");
-    }
-  } catch { /* push is best-effort */ }
+  const pushSummary = await deliverUserWebPush(c, userId, "admin_message", title, body, { enforcePref: false });
+  if (pushSummary.sent > 0) channels.push("push:sent");
+  else if (pushSummary.failed > 0) channels.push("push:failed:" + (pushSummary.reason || "error"));
   await c.run(
     "INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)",
     uid(), userId, "admin_message", title, body, channels.join(",")
