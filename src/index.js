@@ -205,7 +205,8 @@ async function ensureSchemaUpgrades(db) {
 
 async function signJWT(env, payload) {
   if (!env.JWT_SECRET) bad("Server authentication is not configured", 500);
-  const ttl = Math.min(86400 * 7, Math.max(300, parseInt(env.JWT_TTL_SECONDS || "86400", 10) || 86400));
+  const defaultTtl = 86400 * 30; // 30 days persistent session
+  const ttl = Math.min(86400 * 90, Math.max(300, parseInt(env.JWT_TTL_SECONDS || String(defaultTtl), 10) || defaultTtl));
   const iat = Math.floor(Date.now() / 1000);
   const h = b64u(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const p = b64u(enc.encode(JSON.stringify({ ...payload, ver: payload.ver || 1, jti: uid(), iss: "trend-api", iat, exp: iat + ttl })));
