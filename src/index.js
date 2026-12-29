@@ -987,8 +987,9 @@ r("POST", "/api/auth/register", "-", "Register a client or business owner. Retur
 });
 r("POST", "/api/auth/login", "-", "Log in with email, phone, username, or business name and password for a specific role. Returns a token.", { identifier: "ada@example.com", password: "Passw0rd!", role: "client" }, async (c) => {
   need(c.body, "identifier", "password");
-  await enforceRate(c, "login_ip", getClientIp(c.req), 15, 15 * 60 * 1000);
-  await enforceRate(c, "login_acct", String(c.body.identifier).trim().toLowerCase(), 8, 15 * 60 * 1000);
+  const acctKey = String(c.body.identifier).trim().toLowerCase();
+  await enforceRate(c, "login_ip", getClientIp(c.req), 60, 15 * 60 * 1000);
+  await enforceRate(c, "login_acct", acctKey, 25, 15 * 60 * 1000);
   const requestedRole = c.body.role === "business" || c.body.role === "client" ? c.body.role : null;
   const rawPw = String(c.body.password);
   const candidates = await findUsersByIdentifier(c, c.body.identifier, requestedRole);
@@ -996,6 +997,7 @@ r("POST", "/api/auth/login", "-", "Log in with email, phone, username, or busine
   if (candidates.length > 0) {
     for (const u of candidates) {
       if (u.salt && u.password_hash && timingSafeEqualStr(u.password_hash, await hashPw(rawPw, u.salt))) {
+        try { await c.run("DELETE FROM rate_limits WHERE key=?", `login_acct:${acctKey}`); } catch {}
         return {
           token: await signJWT(c.env, { sub: u.id, role: u.role, ver: u.token_version || 1 }),
           user: { id: u.id, role: u.role, name: u.name, email: u.email, phone: u.phone, image: u.image, verified: !!u.verified },
