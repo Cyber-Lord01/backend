@@ -22,8 +22,14 @@ async function hkdf(salt, ikm, info, len) {
 }
 
 export async function encryptPayload(sub, payloadText) {
+  if (!sub?.p256dh || !sub?.auth) {
+    throw new Error("missing_subscription_keys");
+  }
   const uaPub = b64uToBytes(sub.p256dh);
   const authSecret = b64uToBytes(sub.auth);
+  if (uaPub.length !== 65 || authSecret.length < 16) {
+    throw new Error("invalid_subscription_keys");
+  }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
   const asPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
@@ -49,26 +55,72 @@ async function vapidJwt(env, audience) {
   return head + "." + claims + "." + bytesToB64u(sig);
 }
 
-/** Returns "sent" | "gone" (subscription expired, delete it) | "failed:<reason>" */
-export async function sendWebPush(env, sub, payload, fetchImpl = fetch) {
-  try {
-    if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return "failed:not_configured";
-    const body = await encryptPayload(sub, JSON.stringify(payload));
-    const jwt = await vapidJwt(env, new URL(sub.endpoint).origin);
-    const res = await fetchImpl(sub.endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`,
-        "Content-Encoding": "aes128gcm",
-        "Content-Type": "application/octet-stream",
-        TTL: "86400",
-        Urgency: "high",
-      },
-      body,
-    });
-    if (res.status === 404 || res.status === 410) return "gone";
-    return res.ok ? "sent" : "failed:" + res.status;
-  } catch (e) {
-    return "failed:" + String(e?.message || e).slice(0, 80);
+/**
+ * Detailed Web Push sender with bounded retry on transient 429/5xx/network errors.
+ * Returns { status: "sent" | "gone" | "failed", httpStatus?: number, reason?: string, attempts: number }.
+ */
+export async function sendWebPushDetailed(env, sub, payload, fetchImpl = fetch, { maxRetries = 1 } = {}) {
+  if (!env?.VAPID_PUBLIC_KEY || !env?.VAPID_PRIVATE_KEY) {
+    return { status: "failed", reason: "not_configured", attempts: 0 };
   }
+  if (!sub?.endpoint) {
+    return { status: "failed", reason: "missing_endpoint", attempts: 0 };
+  }
+  let body;
+  let jwt;
+  try {
+    body = await encryptPayload(sub, JSON.stringify(payload));
+    jwt = await vapidJwt(env, new URL(sub.endpoint).origin);
+  } catch (e) {
+    const msg = String(e?.message || e).slice(0, 80);
+    if (msg === "missing_subscription_keys" || msg === "invalid_subscription_keys") {
+      return { status: "gone", reason: msg, attempts: 0 };
+    }
+    return { status: "failed", reason: msg, attempts: 0 };
+  }
+
+  let attempts = 0;
+  let lastStatus = 0;
+  let lastReason = "unknown";
+  const totalTries = Math.max(1, maxRetries + 1);
+
+  for (let i = 0; i < totalTries; i++) {
+    attempts++;
+    try {
+      const res = await fetchImpl(sub.endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`,
+          "Content-Encoding": "aes128gcm",
+          "Content-Type": "application/octet-stream",
+          TTL: "86400",
+          Urgency: "high",
+        },
+        body,
+      });
+      lastStatus = Number(res.status || 0);
+      if (lastStatus === 404 || lastStatus === 410) {
+        return { status: "gone", httpStatus: lastStatus, reason: "subscription_expired", attempts };
+      }
+      if (res.ok) {
+        return { status: "sent", httpStatus: lastStatus, attempts };
+      }
+      lastReason = String(lastStatus);
+      // Only retry transient rate-limit or 5xx push-service errors
+      if (lastStatus !== 429 && lastStatus < 500) {
+        return { status: "failed", httpStatus: lastStatus, reason: lastReason, attempts };
+      }
+    } catch (e) {
+      lastReason = String(e?.message || e).slice(0, 80);
+    }
+  }
+  return { status: "failed", httpStatus: lastStatus || undefined, reason: lastReason, attempts };
+}
+
+/** Backward-compatible helper: returns "sent" | "gone" | "failed:<reason>" */
+export async function sendWebPush(env, sub, payload, fetchImpl = fetch) {
+  const res = await sendWebPushDetailed(env, sub, payload, fetchImpl);
+  if (res.status === "sent") return "sent";
+  if (res.status === "gone") return "gone";
+  return "failed:" + (res.reason || res.httpStatus || "unknown");
 }
