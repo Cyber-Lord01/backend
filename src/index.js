@@ -205,7 +205,7 @@ async function ensureSchemaUpgrades(db) {
 
 async function signJWT(env, payload) {
   if (!env.JWT_SECRET) bad("Server authentication is not configured", 500);
-  const ttl = Math.min(86400 * 7, Math.max(300, parseInt(env.JWT_TTL_SECONDS || "86400", 10) || 86400));
+  const ttl = Math.min(86400 * 30, Math.max(300, parseInt(env.JWT_TTL_SECONDS || String(86400 * 30), 10) || 86400 * 30));
   const iat = Math.floor(Date.now() / 1000);
   const h = b64u(enc.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const p = b64u(enc.encode(JSON.stringify({ ...payload, ver: payload.ver || 1, jti: uid(), iss: "trend-api", iat, exp: iat + ttl })));
@@ -1954,13 +1954,23 @@ r("GET", "/api/bookings", "client,business,staff", "My bookings (role-aware). Qu
   if (c.q.get("from")) { sql += " AND bk.date>=?"; a.push(c.q.get("from")); } if (c.q.get("to")) { sql += " AND bk.date<=?"; a.push(c.q.get("to")); }
   if (c.q.get("q")) { sql += " AND (s.name LIKE ? OR cu.name LIKE ?)"; a.push("%" + c.q.get("q") + "%", "%" + c.q.get("q") + "%"); }
   const rows = await c.all(sql + " ORDER BY bk.date DESC,bk.start_time DESC LIMIT 200", ...a);
-  return Promise.all(rows.map(async (row) => ({
-    ...row,
-    addons: await resolveBookingAddons(c, row.addons),
-    client_note: cleanBookingNote(row.notes),
-    client_visits: Number(row.client_visits || 1),
-    service_image: pj(row.service_images, [])[0] || null,
-  })));
+  const serverNow = Date.now();
+  return Promise.all(rows.map(async (row) => {
+    const parsedReq = pj(row.reschedule_request, null);
+    const rescheduleRemainingSeconds =
+      parsedReq && Number(parsedReq.expires_at) > serverNow
+        ? Math.max(0, Math.floor((Number(parsedReq.expires_at) - serverNow) / 1000))
+        : 0;
+    return {
+      ...row,
+      addons: await resolveBookingAddons(c, row.addons),
+      client_note: cleanBookingNote(row.notes),
+      client_visits: Number(row.client_visits || 1),
+      service_image: pj(row.service_images, [])[0] || null,
+      server_now: serverNow,
+      reschedule_remaining_seconds: rescheduleRemainingSeconds,
+    };
+  }));
 });
 r("GET", "/api/bookings/:id", "client,business,staff", "Booking details", null, async (c) => {
   return loadBooking(c, c.params.id);
