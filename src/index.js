@@ -734,6 +734,12 @@ async function loadBooking(c, id) {
   if (!(u.role === "admin" || b.client_id === u.sub || b.owner_id === u.sub || (u.role === "staff" && b.staff_id === u.sub))) bad("Forbidden", 403);
   const imgs = pj(b.service_images, []);
   const resolvedAddons = await resolveBookingAddons(c, b.addons);
+  const parsedReschedule = pj(b.reschedule_request, null);
+  const serverNow = Date.now();
+  const rescheduleRemainingSeconds =
+    parsedReschedule && Number(parsedReschedule.expires_at) > serverNow
+      ? Math.max(0, Math.floor((Number(parsedReschedule.expires_at) - serverNow) / 1000))
+      : 0;
   return {
     ...b,
     addons: resolvedAddons,
@@ -741,6 +747,8 @@ async function loadBooking(c, id) {
     client_visits: Number(b.client_visits || 1),
     service_images: imgs,
     service_image: imgs[0] || null,
+    server_now: serverNow,
+    reschedule_remaining_seconds: rescheduleRemainingSeconds,
   };
 }
 const FLOW = { pending: ["upcoming", "declined", "cancelled"], upcoming: ["awaiting_arrival", "in_progress", "cancelled"], awaiting_arrival: ["in_progress", "cancelled"], in_progress: ["completed"] };
