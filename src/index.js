@@ -2528,17 +2528,15 @@ r("POST", "/api/push/subscribe", "any", "Register a browser Web Push subscriptio
   }
   const p256dh = String(c.body?.keys?.p256dh || c.body?.p256dh || "").trim();
   const auth = String(c.body?.keys?.auth || c.body?.auth || "").trim();
-  const existing = await c.one("SELECT user_id FROM push_subscriptions WHERE endpoint=?", checked.url);
-  if (existing && existing.user_id !== c.user.sub) bad("Push subscription endpoint belongs to another account", 403);
   try {
     await c.run(
-      "INSERT INTO push_subscriptions(id,user_id,role,endpoint,p256dh,auth) VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
+      "INSERT INTO push_subscriptions(id,user_id,role,endpoint,p256dh,auth) VALUES(?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
       uid(), c.user.sub, c.user.role || "client", checked.url, p256dh, auth
     );
   } catch (err) {
     if (!String(err?.message || err).includes("no column named id")) throw err;
     await c.run(
-      "INSERT INTO push_subscriptions(endpoint,user_id,role,p256dh,auth) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
+      "INSERT INTO push_subscriptions(endpoint,user_id,role,p256dh,auth) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,role=excluded.role,p256dh=excluded.p256dh,auth=excluded.auth",
       checked.url, c.user.sub, c.user.role || "client", p256dh, auth
     );
   }
