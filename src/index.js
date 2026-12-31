@@ -514,35 +514,64 @@ async function deliverUserWebPush(c, userId, type, title, body, { enforcePref = 
 async function notify(c, userId, type, title, body, emailHtml = null) {
   const u = await c.one("SELECT email,phone,settings FROM users WHERE id=?", userId) || await c.one("SELECT email,phone,'{}' settings FROM staff WHERE id=?", userId);
   if (!u) return;
-  const s = pj(u.settings, {}); const d = [];
+  const s = pj(u.settings, {});
+  const notifId = uid();
+  // Insert in-app notification immediately so swipeable banners & notification feeds see it without waiting for SMS/Email
+  await c.run(
+    "INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)",
+    notifId, userId, type, title, body, "in_app"
+  ).catch(() => {});
+
+  const d = [];
+  const tasks = [];
+
+  // Fire Web Push immediately in parallel (never blocked by SMS or Email)
+  tasks.push(
+    (async () => {
+      const pushSummary = await deliverUserWebPush(c, userId, type, "TREND - " + title, body, { enforcePref: true });
+      if (pushSummary.sent > 0) d.push("push:sent");
+      else if (pushSummary.skipped) d.push("push:disabled");
+      else if (pushSummary.failed > 0) d.push("push:failed:" + (pushSummary.reason || "error"));
+    })()
+  );
+
   if (u.phone && s.sms !== false) {
-    const t0 = Date.now();
-    const smsRes = await sendSMS(c.env, u.phone, "TREND - " + title + ": " + body);
-    d.push("sms:" + smsRes);
-    try {
-      await c.run(
-        "INSERT INTO api_telemetry(id,method,path,status,latency_ms,service,error_msg) VALUES(?,?,?,?,?,'termii',?)",
-        uid(), "NOTIFY", type, smsRes.startsWith("failed") ? 502 : 200, Date.now() - t0, smsRes
-      );
-    } catch { /* non-fatal */ }
+    tasks.push(
+      (async () => {
+        const t0 = Date.now();
+        const smsRes = await sendSMS(c.env, u.phone, "TREND - " + title + ": " + body);
+        d.push("sms:" + smsRes);
+        try {
+          await c.run(
+            "INSERT INTO api_telemetry(id,method,path,status,latency_ms,service,error_msg) VALUES(?,?,?,?,?,'termii',?)",
+            uid(), "NOTIFY", type, smsRes.startsWith("failed") ? 502 : 200, Date.now() - t0, smsRes
+          );
+        } catch { /* non-fatal */ }
+      })()
+    );
   }
+
   if (u.email && s.email !== false) {
-    const t0 = Date.now();
-    const html = emailHtml || renderTrendEmailHtml({ title, badge: type.replace(/_/g, " ").toUpperCase(), intro: body });
-    const mailRes = await sendEmail(c.env, u.email, "TREND: " + title, html);
-    d.push("email:" + mailRes);
-    try {
-      await c.run(
-        "INSERT INTO api_telemetry(id,method,path,status,latency_ms,service,error_msg) VALUES(?,?,?,?,?,'brevo',?)",
-        uid(), "NOTIFY", type, mailRes.startsWith("failed") ? 502 : 200, Date.now() - t0, mailRes
-      );
-    } catch { /* non-fatal */ }
+    tasks.push(
+      (async () => {
+        const t0 = Date.now();
+        const html = emailHtml || renderTrendEmailHtml({ title, badge: type.replace(/_/g, " ").toUpperCase(), intro: body });
+        const mailRes = await sendEmail(c.env, u.email, "TREND: " + title, html);
+        d.push("email:" + mailRes);
+        try {
+          await c.run(
+            "INSERT INTO api_telemetry(id,method,path,status,latency_ms,service,error_msg) VALUES(?,?,?,?,?,'brevo',?)",
+            uid(), "NOTIFY", type, mailRes.startsWith("failed") ? 502 : 200, Date.now() - t0, mailRes
+          );
+        } catch { /* non-fatal */ }
+      })()
+    );
   }
-  const pushSummary = await deliverUserWebPush(c, userId, type, "TREND - " + title, body, { enforcePref: true });
-  if (pushSummary.sent > 0) d.push("push:sent");
-  else if (pushSummary.skipped) d.push("push:disabled");
-  else if (pushSummary.failed > 0) d.push("push:failed:" + (pushSummary.reason || "error"));
-  await c.run("INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)", uid(), userId, type, title, body, d.join(",") || "in_app");
+
+  await Promise.allSettled(tasks);
+  if (d.length > 0) {
+    await c.run("UPDATE notifications SET delivery=? WHERE id=?", d.join(","), notifId).catch(() => {});
+  }
 }
 async function otp(c, rawTarget, purpose) {
   const target = normTarget(rawTarget);
@@ -4208,33 +4237,49 @@ async function resolveSupportPeer(c, rawId) {
 async function notifyAdminMessage(c, userId, title, body, { sendEmailFlag = false, sendSmsFlag = false } = {}) {
   const u = await c.one("SELECT email,phone,settings FROM users WHERE id=?", userId)
     || await c.one("SELECT email,phone,'{}' settings FROM staff WHERE id=?", userId);
-  const channels = ["in_app"];
-  if (u) {
-    if (sendSmsFlag && u.phone) {
-      const r = await sendSMS(c.env, u.phone, `${title}: ${body}`);
-      channels.push("sms:" + r);
-    }
-    if (sendEmailFlag && u.email) {
-      const r = await sendEmail(
-        c.env,
-        u.email,
-        title,
-        `<div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;color:#000814;">` +
-          `<h2 style="margin:0 0 12px;font-size:18px;">${escHtml(title)}</h2>` +
-          `<p style="margin:0 0 16px;line-height:1.6;white-space:pre-line;">${escHtml(body)}</p>` +
-          `<p style="font-size:12px;color:#606066;">Reply directly inside your TREND app Messages inbox.</p>` +
-        `</div>`
-      );
-      channels.push("email:" + r);
-    }
-  }
-  const pushSummary = await deliverUserWebPush(c, userId, "admin_message", title, body, { enforcePref: false });
-  if (pushSummary.sent > 0) channels.push("push:sent");
-  else if (pushSummary.failed > 0) channels.push("push:failed:" + (pushSummary.reason || "error"));
+  const notifId = uid();
   await c.run(
     "INSERT INTO notifications(id,user_id,type,title,body,delivery) VALUES(?,?,?,?,?,?)",
-    uid(), userId, "admin_message", title, body, channels.join(",")
-  );
+    notifId, userId, "admin_message", title, body, "in_app"
+  ).catch(() => {});
+
+  const channels = ["in_app"];
+  const tasks = [
+    (async () => {
+      const pushSummary = await deliverUserWebPush(c, userId, "admin_message", title, body, { enforcePref: false });
+      if (pushSummary.sent > 0) channels.push("push:sent");
+      else if (pushSummary.failed > 0) channels.push("push:failed:" + (pushSummary.reason || "error"));
+    })(),
+  ];
+  if (u) {
+    if (sendSmsFlag && u.phone) {
+      tasks.push(
+        (async () => {
+          const r = await sendSMS(c.env, u.phone, `${title}: ${body}`);
+          channels.push("sms:" + r);
+        })()
+      );
+    }
+    if (sendEmailFlag && u.email) {
+      tasks.push(
+        (async () => {
+          const r = await sendEmail(
+            c.env,
+            u.email,
+            title,
+            `<div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;color:#000814;">` +
+              `<h2 style="margin:0 0 12px;font-size:18px;">${escHtml(title)}</h2>` +
+              `<p style="margin:0 0 16px;line-height:1.6;white-space:pre-line;">${escHtml(body)}</p>` +
+              `<p style="font-size:12px;color:#606066;">Reply directly inside your TREND app Messages inbox.</p>` +
+            `</div>`
+          );
+          channels.push("email:" + r);
+        })()
+      );
+    }
+  }
+  await Promise.allSettled(tasks);
+  await c.run("UPDATE notifications SET delivery=? WHERE id=?", channels.join(","), notifId).catch(() => {});
   return channels.join(",");
 }
 
